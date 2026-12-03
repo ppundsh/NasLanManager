@@ -4,6 +4,16 @@ Windows 11 上管理「網路線直連 NAS」的工具：直連網段 DHCP／Win
 
 開發中。設計與工作守則見 [CLAUDE.md](CLAUDE.md)；其他文件在 [docs/](docs/)：調查記錄 [research](docs/research.zh-TW.md)、介面規範 [ui-design](docs/ui-design.zh-TW.md)、安全檢視 [security-review](docs/security-review.zh-TW.md)、測試計畫 [test-plan](docs/test-plan.zh-TW.md)、自動更新與簽章 [updates](docs/updates.zh-TW.md)。授權：GPL-3.0。
 
+## 截圖
+
+| 總覽 | 通知中心 |
+|---|---|
+| ![總覽：服務、直連網路、NAS 儲存區與硬碟、UPS](docs/images/overview.jpg) | ![通知中心：來自 SMTP、Syslog、SNMP 與系統的通知](docs/images/inbox.jpg) |
+| **NAS 狀態** | **UPS** |
+| ![NAS 狀態：韌體、運作時間、硬碟 SMART 與儲存區](docs/images/nas.jpg) | ![UPS：電量、負載、即時趨勢、事件紀錄與裝置資訊](docs/images/ups.jpg) |
+| **轉發** | **網路防護** |
+| ![轉發：接收來源、通道與規則](docs/images/forward.jpg) | ![網路防護：DHCP 與 ARP 的防護設定](docs/images/network-protection.jpg) |
+
 ## 開發測試（目前階段）
 
 在專案資料夾：
