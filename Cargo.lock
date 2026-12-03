@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "nlm-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dhcproto",
  "nlm-core",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "nlm-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "des",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "nlm-dhcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "critical-section",
  "dhcproto",
@@ -944,14 +944,14 @@ dependencies = [
 
 [[package]]
 name = "nlm-fluent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "nlm-installer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "miniz_oxide",
  "windows",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "nlm-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nlm-core",
  "serde",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "nlm-manager"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nlm-core",
  "nlm-fluent",
@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "nlm-netcfg"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nlm-core",
  "windows",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "nlm-nut"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "nlm-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dhcproto",
@@ -1030,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "nlm-smtp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mail-parser",
  "nlm-core",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "nlm-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.3.4",
  "libsqlite3-sys",

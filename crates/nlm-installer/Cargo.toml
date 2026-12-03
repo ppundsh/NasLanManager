@@ -8,6 +8,13 @@ description = "NasLanManager installer / updater / uninstaller (needs administra
 [[bin]]
 name = "nlm-installer"
 path = "src/main.rs"
+# Its test executable would get the requireAdministrator manifest (link args for bins) and
+# not start without elevation; the logic is tested by tests/logic.rs instead.
+test = false
+
+[[test]]
+name = "logic"
+path = "tests/logic.rs"
 
 [dependencies]
 miniz_oxide = "0.8"

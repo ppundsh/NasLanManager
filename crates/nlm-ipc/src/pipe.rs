@@ -129,7 +129,6 @@ pub async fn connect(name: &str) -> io::Result<NamedPipeClient> {
 /// FILE_APPEND_DATA (= create pipe instance), which interactive users are no longer granted
 /// (see [`PIPE_SDDL`]).
 fn open_client(name: &str) -> io::Result<NamedPipeClient> {
-    use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING,
