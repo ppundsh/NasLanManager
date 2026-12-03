@@ -1,0 +1,14 @@
+[package]
+name = "nlm-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Encrypted SQLite (SQLite3 Multiple Ciphers via rusqlite) for notifications, UPS history and DHCP leases."
+
+[dependencies]
+nlm-core.workspace = true
+rusqlite.workspace = true
+libsqlite3-sys.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+getrandom = "0.3"

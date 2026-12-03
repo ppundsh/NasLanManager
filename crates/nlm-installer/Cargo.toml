@@ -1,0 +1,19 @@
+[package]
+name = "nlm-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NasLanManager installer / updater / uninstaller (needs administrator rights)."
+
+[[bin]]
+name = "nlm-installer"
+path = "src/main.rs"
+
+[dependencies]
+miniz_oxide = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[build-dependencies]
+miniz_oxide = "0.8"

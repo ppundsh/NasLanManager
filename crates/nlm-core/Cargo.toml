@@ -1,0 +1,25 @@
+[package]
+name = "nlm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-neutral types: configuration and the notification model."
+
+[dependencies]
+serde.workspace = true
+# The embedded SBOM (assets/sbom.json).
+serde_json.workspace = true
+# SNMPv3 user-based security (RFC 3414 / 3826): HMAC-MD5-96 / HMAC-SHA-96, CBC-DES, CFB-AES-128.
+md-5 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+des = "0.8"
+aes = "0.8"
+# Random tokens (webhook).
+getrandom = "0.2"
+# Update verification: minisign (Ed25519) installer signature + YubiKey Ed25519 approval.
+minisign-verify = "0.2"
+ed25519-compact = { version = "2", default-features = false }
+
+[dev-dependencies]
+serde_json.workspace = true

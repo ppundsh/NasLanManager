@@ -1,0 +1,113 @@
+# Fuzz targets for every parser of untrusted input (docs/security-review.zh-TW.md).
+# Run: RUSTC_BOOTSTRAP=1 cargo fuzz run <target> -s none   (see scripts/fuzz.sh)
+[package]
+name = "nlm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nlm-service = { path = "../crates/nlm-service" }
+nlm-smtp = { path = "../crates/nlm-smtp" }
+nlm-dhcp = { path = "../crates/nlm-dhcp" }
+nlm-nut = { path = "../crates/nlm-nut" }
+nlm-core = { path = "../crates/nlm-core" }
+nlm-ipc = { path = "../crates/nlm-ipc" }
+serde_json = "1"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "syslog"
+path = "fuzz_targets/syslog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smtp_session"
+path = "fuzz_targets/smtp_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mail_convert"
+path = "fuzz_targets/mail_convert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snmp"
+path = "fuzz_targets/snmp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webhook"
+path = "fuzz_targets/webhook.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dhcp"
+path = "fuzz_targets/dhcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nut"
+path = "fuzz_targets/nut.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nas"
+path = "fuzz_targets/nas.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls_hello"
+path = "fuzz_targets/tls_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_response"
+path = "fuzz_targets/http_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "update_manifest"
+path = "fuzz_targets/update_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_request"
+path = "fuzz_targets/ipc_request.rs"
+test = false
+doc = false
+bench = false
+
+[patch.crates-io]
+libsqlite3-sys = { path = "../vendor/libsqlite3-sys" }
