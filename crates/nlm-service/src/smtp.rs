@@ -629,7 +629,8 @@ mod tests {
         assert_eq!(list.len(), 1);
         task.abort();
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Windows keeps a file open until the aborted tasks finish: a leftover temp dir is fine.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Reads one (possibly multi-line) reply and checks its code.
@@ -725,7 +726,8 @@ mod tests {
         }
         assert_eq!(h.status().received, 2);
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Windows keeps a file open until the aborted tasks finish: a leftover temp dir is fine.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Tests connect from 127.0.0.1: "this PC" allowed.
@@ -915,6 +917,7 @@ mod tests {
         expect(&mut r, "554").await;
         task.abort();
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Windows keeps a file open until the aborted tasks finish: a leftover temp dir is fine.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

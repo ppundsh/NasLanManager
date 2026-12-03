@@ -138,7 +138,9 @@ mod tests {
     use tokio::net::TcpListener;
 
     /// A client that offers only AES256-SHA with RSA key exchange (like QTS 4.3) gets the
-    /// legacy stack; with legacy off it is refused with a clear reason.
+    /// legacy stack; with legacy off it is refused with a clear reason. (The client is
+    /// OpenSSL, which is not available on Windows.)
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn legacy_client() {
         let m = crate::tls::tests::Map::default();
