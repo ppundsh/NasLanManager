@@ -1,0 +1,2269 @@
+{
+ "format": "NasLanManager SBOM 1 (CycloneDX export: nlm-cli sbom)",
+ "target": "x86_64-pc-windows-msvc",
+ "products": [
+  "nlm-service",
+  "nlm-manager",
+  "nlm-cli",
+  "nlm-installer"
+ ],
+ "components": [
+  {
+   "name": "adler2",
+   "version": "2.0.1",
+   "license": "0BSD OR MIT OR Apache-2.0",
+   "repository": "https://github.com/oyvindln/adler2",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-installer"
+   ]
+  },
+  {
+   "name": "aes",
+   "version": "0.8.4",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/block-ciphers",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "autocfg",
+   "version": "1.5.1",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/cuviper/autocfg",
+   "source": "crates.io",
+   "scope": "build",
+   "used_by": []
+  },
+  {
+   "name": "base64ct",
+   "version": "1.8.3",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/RustCrypto/formats",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "bitflags",
+   "version": "2.13.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/bitflags/bitflags",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "block-buffer",
+   "version": "0.10.4",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/utils",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "bytes",
+   "version": "1.12.1",
+   "license": "MIT",
+   "repository": "https://github.com/tokio-rs/bytes",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "cc",
+   "version": "1.11.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-lang/cc-rs",
+   "source": "crates.io",
+   "scope": "build",
+   "used_by": []
+  },
+  {
+   "name": "cfg-if",
+   "version": "1.0.5",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-lang/cfg-if",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "chacha20",
+   "version": "0.10.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/stream-ciphers",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "chrono",
+   "version": "0.4.45",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/chronotope/chrono",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "cipher",
+   "version": "0.4.4",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/traits",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "const-oid",
+   "version": "0.9.6",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/RustCrypto/formats/tree/master/const-oid",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "core_detect",
+   "version": "1.0.0",
+   "license": "MIT/Apache-2.0",
+   "repository": "https://github.com/thomcc/core_detect",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "cpufeatures",
+   "version": "0.2.17",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/utils",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "cpufeatures",
+   "version": "0.3.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/utils",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "critical-section",
+   "version": "1.2.0",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-embedded/critical-section",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "crypto-common",
+   "version": "0.1.7",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/traits",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "data-encoding",
+   "version": "2.11.1",
+   "license": "MIT",
+   "repository": "https://github.com/ia0/data-encoding",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "der",
+   "version": "0.7.10",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/RustCrypto/formats/tree/master/der",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "deranged",
+   "version": "0.5.9",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/jhpratt/deranged",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "des",
+   "version": "0.8.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/block-ciphers",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "dhcproto",
+   "version": "0.15.0",
+   "license": "MIT",
+   "repository": "https://github.com/bluecatengineering/dhcproto",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "dhcproto-macros",
+   "version": "0.2.0",
+   "license": "MIT",
+   "repository": "https://github.com/bluecatengineering/dhcproto",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "digest",
+   "version": "0.10.7",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/traits",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "displaydoc",
+   "version": "0.2.7",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/yaahc/displaydoc",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "ed25519-compact",
+   "version": "2.6.1",
+   "license": "MIT",
+   "repository": "https://github.com/jedisct1/rust-ed25519-compact",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "encoding_rs",
+   "version": "0.8.44",
+   "license": "(Apache-2.0 OR MIT) AND BSD-3-Clause",
+   "repository": "https://github.com/hsivonen/encoding_rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "equivalent",
+   "version": "1.0.3",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/indexmap-rs/equivalent",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "fallible-iterator",
+   "version": "0.3.0",
+   "license": "MIT/Apache-2.0",
+   "repository": "https://github.com/sfackler/rust-fallible-iterator",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "fallible-streaming-iterator",
+   "version": "0.1.9",
+   "license": "MIT/Apache-2.0",
+   "repository": "https://github.com/sfackler/fallible-streaming-iterator",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "find-msvc-tools",
+   "version": "0.1.15",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-lang/cc-rs",
+   "source": "crates.io",
+   "scope": "build",
+   "used_by": []
+  },
+  {
+   "name": "foldhash",
+   "version": "0.2.0",
+   "license": "Zlib",
+   "repository": "https://github.com/orlp/foldhash",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "form_urlencoded",
+   "version": "1.2.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/servo/rust-url",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "generic-array",
+   "version": "0.14.7",
+   "license": "MIT",
+   "repository": "https://github.com/fizyk20/generic-array.git",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "getrandom",
+   "version": "0.2.17",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-random/getrandom",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "getrandom",
+   "version": "0.3.4",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-random/getrandom",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "getrandom",
+   "version": "0.4.3",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-random/getrandom",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "hashbrown",
+   "version": "0.17.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-lang/hashbrown",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "hashify",
+   "version": "0.2.9",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/stalwartlabs/hashify",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "hashlink",
+   "version": "0.12.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/djc/hashlink",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "hickory-proto",
+   "version": "0.26.3",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/hickory-dns/hickory-dns",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "hmac",
+   "version": "0.12.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/MACs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "icu_collections",
+   "version": "2.4.0",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "icu_locale_core",
+   "version": "2.4.0",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "icu_normalizer",
+   "version": "2.4.0",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "icu_normalizer_data",
+   "version": "2.4.0",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "icu_properties",
+   "version": "2.4.0",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "icu_properties_data",
+   "version": "2.4.0",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "icu_provider",
+   "version": "2.4.0",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "idna",
+   "version": "1.1.0",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/servo/rust-url/",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "idna_adapter",
+   "version": "1.2.2",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/hsivonen/idna_adapter",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "indexmap",
+   "version": "2.14.2",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/indexmap-rs/indexmap",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "inout",
+   "version": "0.1.4",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/utils",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "ipnet",
+   "version": "2.12.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/krisprice/ipnet",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "itoa",
+   "version": "1.0.19",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/dtolnay/itoa",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "lazy_static",
+   "version": "1.5.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-lang-nursery/lazy-static.rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "libm",
+   "version": "0.2.16",
+   "license": "MIT",
+   "repository": "https://github.com/rust-lang/compiler-builtins",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "libsqlite3-sys",
+   "version": "0.40.0",
+   "license": "MIT",
+   "repository": "https://github.com/rusqlite/rusqlite",
+   "source": "vendored",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "litemap",
+   "version": "0.8.3",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "lock_api",
+   "version": "0.4.14",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/Amanieu/parking_lot",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "log",
+   "version": "0.4.35",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-lang/log",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "mail-parser",
+   "version": "0.11.9",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/stalwartlabs/mail-parser",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "md-5",
+   "version": "0.10.6",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/hashes",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "memchr",
+   "version": "2.8.3",
+   "license": "Unlicense OR MIT",
+   "repository": "https://github.com/BurntSushi/memchr",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "minisign-verify",
+   "version": "0.2.5",
+   "license": "MIT",
+   "repository": "https://github.com/jedisct1/rust-minisign-verify",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "miniz_oxide",
+   "version": "0.8.9",
+   "license": "MIT OR Zlib OR Apache-2.0",
+   "repository": "https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-installer"
+   ]
+  },
+  {
+   "name": "mio",
+   "version": "1.2.5",
+   "license": "MIT",
+   "repository": "https://github.com/tokio-rs/mio",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "multiversion_no_op",
+   "version": "1.0.0",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/hsivonen/multiversion_no_op",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "native-tls",
+   "version": "0.2.18",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-native-tls/rust-native-tls",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "nlm-cli",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli"
+   ]
+  },
+  {
+   "name": "nlm-core",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "nlm-dhcp",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "nlm-fluent",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-manager"
+   ]
+  },
+  {
+   "name": "nlm-installer",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-installer"
+   ]
+  },
+  {
+   "name": "nlm-ipc",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "nlm-manager",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-manager"
+   ]
+  },
+  {
+   "name": "nlm-netcfg",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "nlm-nut",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later AND MIT",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "nlm-service",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "nlm-smtp",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "nlm-store",
+   "version": "0.1.0",
+   "license": "GPL-3.0-or-later",
+   "repository": "",
+   "source": "workspace",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "num-bigint-dig",
+   "version": "0.8.6",
+   "license": "MIT/Apache-2.0",
+   "repository": "https://github.com/dignifiedquire/num-bigint",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "num-conv",
+   "version": "0.2.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/jhpratt/num-conv",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "num-integer",
+   "version": "0.1.47",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-num/num-integer",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "num-iter",
+   "version": "0.1.46",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-num/num-iter",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "num-traits",
+   "version": "0.2.19",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-num/num-traits",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "once_cell",
+   "version": "1.21.4",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/matklad/once_cell",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "parking_lot",
+   "version": "0.12.5",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/Amanieu/parking_lot",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "parking_lot_core",
+   "version": "0.9.12",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/Amanieu/parking_lot",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "pem-rfc7468",
+   "version": "0.7.0",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/RustCrypto/formats/tree/master/pem-rfc7468",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "percent-encoding",
+   "version": "2.3.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/servo/rust-url/",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "pin-project-lite",
+   "version": "0.2.17",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/taiki-e/pin-project-lite",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "pkcs1",
+   "version": "0.7.5",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/RustCrypto/formats/tree/master/pkcs1",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "pkcs8",
+   "version": "0.10.2",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/RustCrypto/formats/tree/master/pkcs8",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "pkg-config",
+   "version": "0.3.34",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-lang/pkg-config-rs",
+   "source": "crates.io",
+   "scope": "build",
+   "used_by": []
+  },
+  {
+   "name": "portable-atomic",
+   "version": "1.15.0",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/taiki-e/portable-atomic",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "potential_utf",
+   "version": "0.1.6",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "powerfmt",
+   "version": "0.2.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/jhpratt/powerfmt",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "ppv-lite86",
+   "version": "0.2.21",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/cryptocorrosion/cryptocorrosion",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "proc-macro2",
+   "version": "1.0.107",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/dtolnay/proc-macro2",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "quote",
+   "version": "1.0.47",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/dtolnay/quote",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rand",
+   "version": "0.10.4",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-random/rand",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rand",
+   "version": "0.8.8",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-random/rand",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rand_chacha",
+   "version": "0.3.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-random/rand",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rand_core",
+   "version": "0.10.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-random/rand_core",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rand_core",
+   "version": "0.6.4",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-random/rand",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rcgen",
+   "version": "0.14.10",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rustls/rcgen",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "ring",
+   "version": "0.17.14",
+   "license": "Apache-2.0 AND ISC",
+   "repository": "https://github.com/briansmith/ring",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rsa",
+   "version": "0.9.10",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/RSA",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rusqlite",
+   "version": "0.43.0",
+   "license": "MIT",
+   "repository": "https://github.com/rusqlite/rusqlite",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rustls",
+   "version": "0.23.46",
+   "license": "Apache-2.0 OR ISC OR MIT",
+   "repository": "https://github.com/rustls/rustls",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rustls-pki-types",
+   "version": "1.16.0",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rustls/pki-types",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rustls-webpki",
+   "version": "0.103.17",
+   "license": "ISC",
+   "repository": "https://github.com/rustls/webpki",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "rustversion",
+   "version": "1.0.23",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/dtolnay/rustversion",
+   "source": "crates.io",
+   "scope": "build",
+   "used_by": []
+  },
+  {
+   "name": "schannel",
+   "version": "0.1.30",
+   "license": "MIT",
+   "repository": "https://github.com/steffengy/schannel-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "scopeguard",
+   "version": "1.2.0",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/bluss/scopeguard",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "serde",
+   "version": "1.0.229",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/serde-rs/serde",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "serde_core",
+   "version": "1.0.229",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/serde-rs/serde",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "serde_derive",
+   "version": "1.0.229",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/serde-rs/serde",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "serde_json",
+   "version": "1.0.154",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/serde-rs/json",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "sha1",
+   "version": "0.10.7",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/RustCrypto/hashes",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "shlex",
+   "version": "2.0.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/comex/rust-shlex",
+   "source": "crates.io",
+   "scope": "build",
+   "used_by": []
+  },
+  {
+   "name": "signature",
+   "version": "2.2.0",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/RustCrypto/traits/tree/master/signature",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "simdutf8",
+   "version": "0.1.5",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rusticstuff/simdutf8",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "smallvec",
+   "version": "1.16.5",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/servo/rust-smallvec",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "socket2",
+   "version": "0.6.5",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rust-lang/socket2",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "spin",
+   "version": "0.9.9",
+   "license": "MIT",
+   "repository": "https://github.com/mvdnes/spin-rs.git",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "spki",
+   "version": "0.7.3",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/RustCrypto/formats/tree/master/spki",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "sqlite3mc-src",
+   "version": "206.1.0+sqlite3mc-2.6.1-sqlite-3.54.0",
+   "license": "MIT AND CC0-1.0 AND Unlicense AND (CC0-1.0 OR Apache-2.0)",
+   "repository": "https://github.com/LucaCappelletti94/sqlite3mc-src",
+   "source": "crates.io",
+   "scope": "build",
+   "used_by": []
+  },
+  {
+   "name": "stable_deref_trait",
+   "version": "1.2.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/storyyeller/stable_deref_trait",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "subtle",
+   "version": "2.6.1",
+   "license": "BSD-3-Clause",
+   "repository": "https://github.com/dalek-cryptography/subtle",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "syn",
+   "version": "2.0.119",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/dtolnay/syn",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "syn",
+   "version": "3.0.10",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/dtolnay/syn",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "synstructure",
+   "version": "0.14.0",
+   "license": "MIT",
+   "repository": "https://github.com/mystor/synstructure",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "thiserror",
+   "version": "2.0.21",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/dtolnay/thiserror",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "thiserror-impl",
+   "version": "2.0.21",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/dtolnay/thiserror",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "time",
+   "version": "0.3.55",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/time-rs/time",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "time-core",
+   "version": "0.1.9",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/time-rs/time",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "tinystr",
+   "version": "0.8.5",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "tinyvec",
+   "version": "1.13.3",
+   "license": "Zlib OR Apache-2.0 OR MIT",
+   "repository": "https://github.com/Lokathor/tinyvec",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "tokio",
+   "version": "1.54.1",
+   "license": "MIT",
+   "repository": "https://github.com/tokio-rs/tokio",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "tokio-macros",
+   "version": "2.7.2",
+   "license": "MIT",
+   "repository": "https://github.com/tokio-rs/tokio",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "tokio-native-tls",
+   "version": "0.3.1",
+   "license": "MIT",
+   "repository": "https://github.com/tokio-rs/tls",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "tokio-rustls",
+   "version": "0.26.6",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/rustls/tokio-rustls",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "tracing",
+   "version": "0.1.44",
+   "license": "MIT",
+   "repository": "https://github.com/tokio-rs/tracing",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "tracing-core",
+   "version": "0.1.36",
+   "license": "MIT",
+   "repository": "https://github.com/tokio-rs/tracing",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "typenum",
+   "version": "1.20.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/paholg/typenum",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "unicode-ident",
+   "version": "1.0.27",
+   "license": "(MIT OR Apache-2.0) AND Unicode-3.0",
+   "repository": "https://github.com/dtolnay/unicode-ident",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "untrusted",
+   "version": "0.9.0",
+   "license": "ISC",
+   "repository": "https://github.com/briansmith/untrusted",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "url",
+   "version": "2.5.8",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/servo/rust-url",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "utf8_iter",
+   "version": "1.1.0",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/hsivonen/utf8_iter",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "utf_types",
+   "version": "1.0.0",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/hsivonen/utf_types",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "vcpkg",
+   "version": "0.2.15",
+   "license": "MIT/Apache-2.0",
+   "repository": "https://github.com/mcgoo/vcpkg-rs",
+   "source": "crates.io",
+   "scope": "build",
+   "used_by": []
+  },
+  {
+   "name": "version_check",
+   "version": "0.9.5",
+   "license": "MIT/Apache-2.0",
+   "repository": "https://github.com/SergioBenitez/version_check",
+   "source": "crates.io",
+   "scope": "build",
+   "used_by": []
+  },
+  {
+   "name": "webpki-roots",
+   "version": "1.0.12",
+   "license": "CDLA-Permissive-2.0",
+   "repository": "https://github.com/rustls/webpki-roots",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "widestring",
+   "version": "1.2.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/VoidStarKat/widestring-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows",
+   "version": "0.62.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-collections",
+   "version": "0.3.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-core",
+   "version": "0.62.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-future",
+   "version": "0.3.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-implement",
+   "version": "0.60.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-interface",
+   "version": "0.59.3",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-link",
+   "version": "0.2.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-numerics",
+   "version": "0.3.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-result",
+   "version": "0.4.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-service",
+   "version": "0.8.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/mullvad/windows-service-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-strings",
+   "version": "0.5.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-sys",
+   "version": "0.61.2",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "windows-threading",
+   "version": "0.2.1",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/microsoft/windows-rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-installer",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "writeable",
+   "version": "0.6.4",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "yasna",
+   "version": "0.6.0",
+   "license": "MIT OR Apache-2.0",
+   "repository": "https://github.com/qnighy/yasna.rs",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "yoke",
+   "version": "0.8.4",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "yoke-derive",
+   "version": "0.8.4",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "zerocopy",
+   "version": "0.8.64",
+   "license": "BSD-2-Clause OR Apache-2.0 OR MIT",
+   "repository": "https://github.com/google/zerocopy",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "zerofrom",
+   "version": "0.1.8",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "zerofrom-derive",
+   "version": "0.1.8",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "zeroize",
+   "version": "1.9.2",
+   "license": "Apache-2.0 OR MIT",
+   "repository": "https://github.com/RustCrypto/utils",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "zerotrie",
+   "version": "0.2.5",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "zerovec",
+   "version": "0.11.9",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "zerovec-derive",
+   "version": "0.11.7",
+   "license": "Unicode-3.0",
+   "repository": "https://github.com/unicode-org/icu4x",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-service"
+   ]
+  },
+  {
+   "name": "zmij",
+   "version": "1.0.23",
+   "license": "MIT",
+   "repository": "https://github.com/dtolnay/zmij",
+   "source": "crates.io",
+   "scope": "runtime",
+   "used_by": [
+    "nlm-cli",
+    "nlm-manager",
+    "nlm-service"
+   ]
+  }
+ ],
+ "resources": [
+  {
+   "name": "SQLite3 Multiple Ciphers",
+   "version": "from sqlite3mc-src (see vendor/README.zh-TW.md)",
+   "license": "MIT",
+   "kind": "library",
+   "source": "C amalgamation compiled into nlm-service (encrypted notification database)"
+  },
+  {
+   "name": "Segoe Fluent Icons / Segoe UI",
+   "version": "Windows 11",
+   "license": "Microsoft (part of Windows, not shipped)",
+   "kind": "font",
+   "source": "used from the system for icons and text"
+  },
+  {
+   "name": "Release signing public key (minisign, Ed25519)",
+   "version": "assets/*.pub",
+   "license": "project",
+   "kind": "key",
+   "source": "embedded in nlm-core; verifies update installers"
+  }
+ ],
+ "excluded": [
+  "android_system_properties 0.1.6",
+  "asn1-rs 0.7.2",
+  "asn1-rs-derive 0.6.0",
+  "asn1-rs-impl 0.2.0",
+  "bit-vec 0.9.1",
+  "bumpalo 3.20.4",
+  "combine 4.6.9",
+  "core-foundation 0.10.1",
+  "core-foundation-sys 0.8.7",
+  "der-parser 10.0.0",
+  "errno 0.3.15",
+  "fastrand 2.5.0",
+  "foreign-types 0.3.2",
+  "foreign-types-shared 0.1.1",
+  "futures-core 0.3.34",
+  "futures-task 0.3.34",
+  "futures-util 0.3.34",
+  "iana-time-zone 0.1.65",
+  "iana-time-zone-haiku 0.1.2",
+  "jni 0.22.4",
+  "jni-macros 0.22.4",
+  "jni-sys 0.4.1",
+  "jni-sys-macros 0.4.1",
+  "js-sys 0.3.107",
+  "libc 0.2.191",
+  "linux-raw-sys 0.12.1",
+  "minimal-lexical 0.2.1",
+  "nom 7.1.3",
+  "num-bigint 0.4.8",
+  "oid-registry 0.8.1",
+  "openssl 0.10.82",
+  "openssl-macros 0.1.1",
+  "openssl-probe 0.2.2",
+  "openssl-sys 0.9.118",
+  "r-efi 5.3.0",
+  "r-efi 6.0.0",
+  "redox_syscall 0.5.18",
+  "rsqlite-vfs 0.2.0",
+  "rustc_version 0.4.1",
+  "rusticata-macros 4.1.0",
+  "rustix 1.1.6",
+  "same-file 1.0.6",
+  "security-framework 3.7.0",
+  "security-framework-sys 2.17.0",
+  "semver 1.0.28",
+  "signal-hook-registry 1.4.8",
+  "simd_cesu8 1.2.0",
+  "slab 0.4.12",
+  "sqlite-wasm-rs 0.6.3",
+  "synstructure 0.13.2",
+  "tempfile 3.27.0",
+  "time-macros 0.2.32",
+  "walkdir 2.5.0",
+  "wasi 0.11.1+wasi-snapshot-preview1",
+  "wasip2 1.0.4+wasi-0.2.12",
+  "wasm-bindgen 0.2.130",
+  "wasm-bindgen-macro 0.2.130",
+  "wasm-bindgen-macro-support 0.2.130",
+  "wasm-bindgen-shared 0.2.130",
+  "winapi-util 0.1.11",
+  "windows-sys 0.52.0",
+  "windows-targets 0.52.6",
+  "windows_aarch64_gnullvm 0.52.6",
+  "windows_aarch64_msvc 0.52.6",
+  "windows_i686_gnu 0.52.6",
+  "windows_i686_gnullvm 0.52.6",
+  "windows_i686_msvc 0.52.6",
+  "windows_x86_64_gnu 0.52.6",
+  "windows_x86_64_gnullvm 0.52.6",
+  "windows_x86_64_msvc 0.52.6",
+  "wit-bindgen 0.57.1",
+  "x509-parser 0.18.1",
+  "zerocopy-derive 0.8.64"
+ ]
+}

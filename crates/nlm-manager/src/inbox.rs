@@ -1,0 +1,1280 @@
+//! Notification center page: filters, list, detail pane and actions. Platform-neutral; the
+//! data arrives through [`InboxPage::set_data`] and actions leave as [`UiCommand`]s.
+
+use crate::bridge::UiCommand;
+use crate::text::{source_label, tr, Lang};
+use nlm_core::notification::{Folder, Notification, Query, Severity, Source};
+use nlm_fluent::color::Rgb;
+use nlm_fluent::flyout::{self, Flyout};
+use nlm_fluent::frame::{Align, Font, Frame, Measure};
+use nlm_fluent::metrics::{self as m, scale};
+use nlm_fluent::textinput::{self as ti, Edit, Key, KeyReply, TextInput};
+use nlm_fluent::theme::Theme;
+use nlm_fluent::widgets::{self, Interaction, ScrollBar};
+use nlm_fluent::Rect;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    Inbox,
+    Unread,
+    Archived,
+}
+
+const FILTERS: [Filter; 3] = [Filter::Inbox, Filter::Unread, Filter::Archived];
+
+impl Filter {
+    /// Segoe Fluent Icons: Mail, MailFill (unread), Library (archive).
+    fn glyph(self) -> char {
+        match self {
+            Filter::Inbox => '\u{E715}',
+            Filter::Unread => '\u{E8A8}',
+            Filter::Archived => '\u{E8F1}',
+        }
+    }
+
+    fn label(self, l: Lang) -> &'static str {
+        match self {
+            Filter::Inbox => tr(l, "收件匣", "Inbox"),
+            Filter::Unread => tr(l, "未讀", "Unread"),
+            Filter::Archived => tr(l, "封存", "Archived"),
+        }
+    }
+
+    pub fn query(self) -> Query {
+        let mut q = Query {
+            limit: 300,
+            ..Default::default()
+        };
+        match self {
+            Filter::Inbox => q.folder = Some(Folder::Inbox),
+            Filter::Unread => {
+                q.folder = Some(Folder::Inbox);
+                q.unread_only = true;
+            }
+            Filter::Archived => q.folder = Some(Folder::Archived),
+        }
+        q
+    }
+}
+
+/// Which senders to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceFilter {
+    All,
+    Mail,
+    Syslog,
+    Snmp,
+    Webhook,
+    System,
+}
+
+const SOURCE_FILTERS: [SourceFilter; 6] = [
+    SourceFilter::All,
+    SourceFilter::Mail,
+    SourceFilter::Syslog,
+    SourceFilter::Snmp,
+    SourceFilter::Webhook,
+    SourceFilter::System,
+];
+
+impl SourceFilter {
+    fn label(self, l: Lang) -> &'static str {
+        match self {
+            SourceFilter::All => tr(l, "全部來源", "All sources"),
+            SourceFilter::Mail => tr(l, "郵件", "Mail"),
+            SourceFilter::Syslog => "Syslog",
+            SourceFilter::Snmp => "SNMP Trap",
+            SourceFilter::Webhook => "Webhook",
+            SourceFilter::System => tr(l, "系統", "System"),
+        }
+    }
+
+    fn sources(self) -> Vec<Source> {
+        match self {
+            SourceFilter::All => vec![],
+            SourceFilter::Mail => vec![Source::Smtp],
+            SourceFilter::Syslog => vec![Source::Syslog],
+            SourceFilter::Snmp => vec![Source::Snmp],
+            SourceFilter::Webhook => vec![Source::Webhook],
+            SourceFilter::System => vec![Source::System, Source::Nas, Source::Nut],
+        }
+    }
+}
+
+const LEVEL_FILTERS: [Option<Severity>; 4] = [
+    None,
+    Some(Severity::Notice),
+    Some(Severity::Warning),
+    Some(Severity::Error),
+];
+
+fn level_label(l: Lang, v: Option<Severity>) -> &'static str {
+    match v {
+        None => tr(l, "全部等級", "All levels"),
+        Some(Severity::Notice) => tr(l, "注意以上", "Notice and up"),
+        Some(Severity::Warning) => tr(l, "警告以上", "Warning and up"),
+        _ => tr(l, "錯誤以上", "Error and up"),
+    }
+}
+
+/// Which pop-up menu is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Menu {
+    Source,
+    Level,
+    /// "批次動作": read all, archive or delete what the filters show.
+    Bulk,
+    /// Confirmation of the bulk delete (opens in place of the Bulk menu).
+    ConfirmDelete,
+}
+
+/// Items of the bulk menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bulk {
+    ReadAll,
+    Archive,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    ToggleRead,
+    TogglePin,
+    ToggleArchive,
+    Delete,
+}
+
+const ACTIONS: [Action; 4] = [
+    Action::ToggleRead,
+    Action::TogglePin,
+    Action::ToggleArchive,
+    Action::Delete,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxHit {
+    Filter(Filter),
+    /// Trigger buttons of the pop-up menus (§9.1).
+    MenuButton(Menu),
+    /// An item of the open menu.
+    MenuItem(usize),
+    Search,
+    Scrollbar,
+    Refresh,
+    Row(i64),
+    Action(Action),
+    List,
+}
+
+/// Rectangles of one layout pass (UI coordinates).
+struct Layout {
+    filters: Vec<(Filter, Rect)>,
+    search: Rect,
+    source_btn: Rect,
+    level_btn: Rect,
+    read_all: Rect,
+    refresh: Rect,
+    list: Rect,
+    detail: Rect,
+    actions: Vec<(Action, Rect)>,
+    row_h: i32,
+    /// Rows: the list inside its border and padding (scrollbar gutter excluded).
+    rows: Rect,
+    bar: ScrollBar,
+}
+
+pub struct InboxPage {
+    lang: Lang,
+    filter: Filter,
+    items: Vec<Notification>,
+    loaded: bool,
+    selected: Option<i64>,
+    scroll: i32,
+    source: SourceFilter,
+    level: Option<Severity>,
+    search: TextInput,
+    search_focus: bool,
+    menu: Option<(Menu, Flyout)>,
+    /// The bulk delete was chosen: the control center opens its confirmation next.
+    pub confirm_pending: bool,
+    /// Scrollbar drag: distance from the pointer to the thumb's top.
+    grab: Option<i32>,
+    /// Seconds east of UTC, for showing local times.
+    utc_offset: i64,
+    pub commands: Vec<UiCommand>,
+}
+
+fn severity_color(t: &Theme, s: Severity) -> Rgb {
+    match s {
+        Severity::Critical | Severity::Error => t.status_err,
+        Severity::Warning => t.status_warn,
+        Severity::Notice | Severity::Info => t.accent.text(t.dark),
+        Severity::Debug => t.text_muted,
+    }
+}
+
+fn severity_label(l: Lang, s: Severity) -> &'static str {
+    match s {
+        Severity::Critical => tr(l, "嚴重", "Critical"),
+        Severity::Error => tr(l, "錯誤", "Error"),
+        Severity::Warning => tr(l, "警告", "Warning"),
+        Severity::Notice => tr(l, "注意", "Notice"),
+        Severity::Info => tr(l, "資訊", "Info"),
+        Severity::Debug => tr(l, "偵錯", "Debug"),
+    }
+}
+
+/// (year, month, day, hour, minute) for Unix seconds shifted by `offset`.
+pub fn civil(ts: i64, offset: i64) -> (i64, u32, u32, u32, u32) {
+    let t = ts + offset;
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400);
+    // Howard Hinnant's days_from_civil inverse.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    (y, mo, d, (secs / 3600) as u32, ((secs % 3600) / 60) as u32)
+}
+
+/// Short time for the list: relative when recent, otherwise local date and time.
+pub fn when(l: Lang, ts: i64, now: i64, offset: i64) -> String {
+    let age = now - ts;
+    match (age, l) {
+        (a, Lang::Zh) if a < 60 => "剛剛".into(),
+        (a, Lang::En) if a < 60 => "just now".into(),
+        (a, Lang::Zh) if a < 3600 => format!("{} 分鐘前", a / 60),
+        (a, Lang::En) if a < 3600 => format!("{} min ago", a / 60),
+        (a, Lang::Zh) if a < 6 * 3600 => format!("{} 小時前", a / 3600),
+        (a, Lang::En) if a < 6 * 3600 => format!("{} h ago", a / 3600),
+        (a, Lang::Ja) if a < 60 => "たった今".into(),
+        (a, Lang::Ja) if a < 3600 => format!("{} 分前", a / 60),
+        (a, Lang::Ja) if a < 6 * 3600 => format!("{} 時間前", a / 3600),
+        _ => full_time(ts, offset),
+    }
+}
+
+pub fn full_time(ts: i64, offset: i64) -> String {
+    let (y, mo, d, h, mi) = civil(ts, offset);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn first_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+impl InboxPage {
+    pub fn new(lang: Lang, utc_offset: i64) -> Self {
+        Self {
+            lang,
+            filter: Filter::Inbox,
+            items: Vec::new(),
+            loaded: false,
+            selected: None,
+            scroll: 0,
+            source: SourceFilter::All,
+            level: None,
+            search: TextInput::new("", 80, ti::any_char),
+            search_focus: false,
+            menu: None,
+            confirm_pending: false,
+            grab: None,
+            utc_offset,
+            commands: vec![UiCommand::Load(Filter::Inbox.query())],
+        }
+    }
+
+    /// The query for everything chosen in the bars.
+    pub fn query(&self) -> Query {
+        let mut q = self.filter.query();
+        q.sources = self.source.sources();
+        q.min_severity = self.level;
+        let text = self.search.text().trim();
+        q.text = (!text.is_empty()).then(|| text.to_string());
+        q
+    }
+
+    /// The bulk menu's items for the current folder.
+    fn bulk_items(&self) -> Vec<(Bulk, String)> {
+        let l = self.lang;
+        let mut v = vec![(Bulk::ReadAll, tr(l, "全部標為已讀", "Mark all read").to_string())];
+        if self.filter != Filter::Archived {
+            v.push((
+                Bulk::Archive,
+                tr(l, "封存篩選結果", "Archive what is shown").to_string(),
+            ));
+        }
+        v.push((
+            Bulk::Delete,
+            tr(l, "刪除篩選結果…", "Delete what is shown…").to_string(),
+        ));
+        v
+    }
+
+    /// "12 則" when the whole result is loaded, else "全部".
+    fn result_count(&self) -> String {
+        let l = self.lang;
+        if self.items.len() < self.query().limit as usize {
+            match l {
+                Lang::Zh => format!("{} 則", self.items.len()),
+                Lang::En => format!("{}", self.items.len()),
+                Lang::Ja => format!("{} 件", self.items.len()),
+            }
+        } else {
+            tr(l, "全部", "all").to_string()
+        }
+    }
+
+    fn reload(&mut self) {
+        self.selected = None;
+        self.scroll = 0;
+        self.loaded = false;
+        self.commands.push(UiCommand::Load(self.query()));
+    }
+
+    pub fn blur(&mut self) -> bool {
+        std::mem::replace(&mut self.search_focus, false)
+    }
+
+    /// A press: focuses the search box (caret), grabs the scrollbar, or leaves the search box.
+    pub fn pointer_down(
+        &mut self,
+        hit: Option<InboxHit>,
+        x: i32,
+        y: i32,
+        panel: Rect,
+        dpi: u32,
+        measure: &dyn Measure,
+    ) -> bool {
+        let lay = self.layout(panel, dpi, measure);
+        match hit {
+            Some(InboxHit::Search) => {
+                self.search_focus = true;
+                self.search.click(x, lay.search, false, dpi, measure);
+                true
+            }
+            Some(InboxHit::Scrollbar) => {
+                self.blur();
+                let (off, grab) = lay.bar.press(y, self.scroll, dpi);
+                self.scroll = off;
+                self.grab = Some(grab);
+                true
+            }
+            _ => self.blur(),
+        }
+    }
+
+    /// Pointer moves while pressed: drags the thumb or extends the search selection.
+    pub fn drag(&mut self, x: i32, y: i32, panel: Rect, dpi: u32, measure: &dyn Measure) -> bool {
+        let lay = self.layout(panel, dpi, measure);
+        if let Some(g) = self.grab {
+            let before = self.scroll;
+            self.scroll = lay.bar.offset_at(y - g, dpi);
+            return before != self.scroll;
+        }
+        if self.search_focus {
+            self.search.click(x, lay.search, true, dpi, measure);
+            return true;
+        }
+        false
+    }
+
+    pub fn release(&mut self) {
+        self.grab = None;
+        if let Some((_, fl)) = &mut self.menu {
+            fl.release();
+        }
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    pub fn close_menu(&mut self) -> bool {
+        self.menu.take().is_some()
+    }
+
+    /// The trigger was released: opens its menu (or closes it when it is the open one).
+    pub fn toggle_menu(&mut self, which: Menu, panel: Rect, dpi: u32, measure: &dyn Measure, now: std::time::Instant) {
+        if matches!(self.menu, Some((m, _)) if m == which) {
+            self.menu = None;
+            return;
+        }
+        self.blur();
+        let lay = self.layout(panel, dpi, measure);
+        let l = self.lang;
+        let (anchor, items, selected): (Rect, Vec<String>, usize) = match which {
+            Menu::Source => (
+                lay.source_btn,
+                SOURCE_FILTERS.iter().map(|f| f.label(l).to_string()).collect(),
+                SOURCE_FILTERS.iter().position(|f| *f == self.source).unwrap_or(0),
+            ),
+            Menu::Level => (
+                lay.level_btn,
+                LEVEL_FILTERS.iter().map(|v| level_label(l, *v).to_string()).collect(),
+                LEVEL_FILTERS.iter().position(|v| *v == self.level).unwrap_or(0),
+            ),
+            Menu::Bulk => (lay.read_all, self.bulk_items().into_iter().map(|b| b.1).collect(), 0),
+            // "Cancel" sits over the button, so a double click does not delete.
+            Menu::ConfirmDelete => (
+                lay.read_all,
+                vec![
+                    match l {
+                        Lang::Zh => format!("確認刪除（{}，釘選的保留）", self.result_count()),
+                        Lang::En => format!("Delete {} (pinned ones stay)", self.result_count()),
+                        Lang::Ja => format!("削除する（{}、ピン留めは残す）", self.result_count()),
+                    },
+                    tr(l, "取消", "Cancel").to_string(),
+                ],
+                1,
+            ),
+        };
+        let bounds = Rect::new(panel.x, 0, panel.w, panel.h);
+        self.menu = Some((which, Flyout::open(anchor, items, selected, bounds, dpi, measure, now)));
+    }
+
+    /// Pointer over the open menu.
+    pub fn menu_hover(&mut self, x: i32, y: i32, dpi: u32) -> bool {
+        let Some((_, fl)) = &mut self.menu else { return false };
+        let h = fl.item_at(x, y, dpi);
+        std::mem::replace(&mut fl.hover, h) != h
+    }
+
+    pub fn menu_press(&mut self, i: usize, now: std::time::Instant) {
+        if let Some((_, fl)) = &mut self.menu {
+            fl.press(i, now);
+        }
+    }
+
+    pub fn animating(&self, now: std::time::Instant) -> bool {
+        self.menu.as_ref().is_some_and(|(_, f)| f.animating(now))
+    }
+
+    /// The open menu, over everything else on the page.
+    /// The name of the folder button under the pointer (drawn above the list).
+    pub fn paint_tip(
+        &self,
+        f: &mut Frame,
+        panel: Rect,
+        dpi: u32,
+        t: &Theme,
+        measure: &dyn Measure,
+        hover: Option<InboxHit>,
+    ) {
+        if self.menu.is_some() {
+            return;
+        }
+        let Some(InboxHit::Filter(fl)) = hover else { return };
+        let lay = self.layout(panel, dpi, measure);
+        if let Some((_, r)) = lay.filters.iter().find(|(x, _)| *x == fl) {
+            // Left edge on the button's (the buttons start the bar).
+            let w = measure.text_width(fl.label(self.lang), Font::Caption) + scale(18, dpi);
+            widgets::tooltip(f, Rect::new(r.x, r.y, w, r.h), fl.label(self.lang), t, dpi, measure);
+        }
+    }
+
+    pub fn paint_menu(&self, f: &mut Frame, t: &Theme, dpi: u32, now: std::time::Instant) {
+        if let Some((_, fl)) = &self.menu {
+            fl.paint(f, t, dpi, now);
+        }
+    }
+
+    #[cfg(test)]
+    fn dragging(&self) -> bool {
+        self.grab.is_some()
+    }
+
+    pub fn key(&mut self, k: &Key) -> KeyReply {
+        if self.menu.is_some() && *k == Key::Escape {
+            self.menu = None;
+            return KeyReply {
+                repaint: true,
+                clipboard: None,
+            };
+        }
+        if !self.search_focus {
+            return KeyReply::default();
+        }
+        let mut reply = KeyReply {
+            repaint: true,
+            clipboard: None,
+        };
+        match self.search.key(k) {
+            Edit::Changed => self.reload(),
+            Edit::Cancel => {
+                if self.search.text().is_empty() {
+                    self.search_focus = false;
+                } else {
+                    self.search.set_text("");
+                    self.reload();
+                }
+            }
+            Edit::Submit => self.search_focus = false,
+            Edit::Clipboard(t, cut) => {
+                if cut {
+                    self.reload();
+                }
+                reply.clipboard = Some(t);
+            }
+            Edit::Moved | Edit::Ignored => {}
+        }
+        reply
+    }
+
+    /// New list from the service (for the current filter).
+    pub fn set_data(&mut self, items: Vec<Notification>) {
+        self.items = items;
+        self.loaded = true;
+        if self.selected.is_some_and(|id| !self.items.iter().any(|n| n.id == id)) {
+            self.selected = None;
+        }
+    }
+
+    fn selected_item(&self) -> Option<&Notification> {
+        self.selected.and_then(|id| self.items.iter().find(|n| n.id == id))
+    }
+
+    fn layout(&self, panel: Rect, dpi: u32, measure: &dyn Measure) -> Layout {
+        let s = |v| scale(v, dpi);
+        let x = panel.x + s(m::CONTENT_LEFT_PAD);
+        let cw = (panel.right() - x - s(m::CONTENT_LEFT_PAD)).max(s(300));
+        let bar_y = s(m::FIRST_CARD_Y);
+        let bar_h = s(32);
+        let mut fx = x;
+        let mut filters = Vec::new();
+        // Folder switch: icons; the name shows in a tooltip (doc §9.1).
+        for f in FILTERS {
+            let w = s(40);
+            filters.push((f, Rect::new(fx, bar_y, w, bar_h)));
+            fx += w + s(2);
+        }
+        let refresh_w = measure.text_width(tr(self.lang, "重新整理", "Refresh"), Font::Body) + s(24);
+        let refresh = Rect::new(x + cw - refresh_w, bar_y, refresh_w, bar_h);
+        let ra_w = flyout::trigger_width(tr(self.lang, "批次動作", "Bulk actions"), dpi, measure);
+        let read_all = Rect::new(refresh.x - s(9) - ra_w, bar_y, ra_w, bar_h);
+
+        // Right side: source and level menus, a divider, then the actions (§9.1).
+        let lw = flyout::trigger_width(level_label(self.lang, self.level), dpi, measure);
+        let level_btn = Rect::new(read_all.x - s(9) - lw, bar_y, lw, bar_h);
+        let sw = flyout::trigger_width(self.source.label(self.lang), dpi, measure);
+        let source_btn = Rect::new(level_btn.x - s(4) - sw, bar_y, sw, bar_h);
+        // Search fills what is left after the folder segments.
+        let sx = fx + s(8);
+        let search = Rect::new(sx, bar_y, (source_btn.x - s(12) - sx).clamp(s(80), s(260)), bar_h);
+        let top = bar_y + bar_h + s(m::CARD_GAP);
+        let bottom = panel.bottom() - s(m::CONTENT_LEFT_PAD);
+        let h = (bottom - top).max(s(120));
+        let list_w = (cw * 55 / 100).max(s(260));
+        let list = Rect::new(x, top, list_w, h);
+        let detail = Rect::new(
+            x + list_w + s(m::CARD_GAP),
+            top,
+            (cw - list_w - s(m::CARD_GAP)).max(0),
+            h,
+        );
+
+        let pad = s(m::CARD_PAD);
+        let mut actions = Vec::new();
+        let mut ax = detail.x + pad;
+        let ay = detail.y + s(104);
+        for a in ACTIONS {
+            let w = measure.text_width(self.action_label(a), Font::Body) + s(24);
+            if ax + w > detail.right() - pad {
+                break;
+            }
+            actions.push((a, Rect::new(ax, ay, w, s(30))));
+            ax += w + s(8);
+        }
+        let row_h = s(62);
+        let inner = list.inflate(-1);
+        let vpad = s(4);
+        let view = inner.h - 2 * vpad;
+        let bar = ScrollBar {
+            track: Rect::new(
+                list.right() - s(m::SCROLLBAR_W) - s(3),
+                list.y + s(4),
+                s(m::SCROLLBAR_W) - s(2),
+                list.h - s(8),
+            ),
+            content: self.items.len() as i32 * row_h,
+            view,
+        };
+        // Rows stop short of the scrollbar when there is one.
+        let gutter = if bar.needed() { s(m::SCROLLBAR_W) + s(4) } else { 0 };
+        let rows = Rect::new(inner.x, inner.y + vpad, inner.w - gutter, view);
+        Layout {
+            filters,
+            search,
+            source_btn,
+            level_btn,
+            read_all,
+            refresh,
+            list,
+            detail,
+            actions,
+            row_h,
+            rows,
+            bar,
+        }
+    }
+
+    fn action_label(&self, a: Action) -> &'static str {
+        let l = self.lang;
+        let n = self.selected_item();
+        match a {
+            Action::ToggleRead if n.is_some_and(|n| n.read) => tr(l, "標為未讀", "Mark unread"),
+            Action::ToggleRead => tr(l, "標為已讀", "Mark read"),
+            Action::TogglePin if n.is_some_and(|n| n.pinned) => tr(l, "取消釘選", "Unpin"),
+            Action::TogglePin => tr(l, "釘選", "Pin"),
+            Action::ToggleArchive if n.is_some_and(|n| n.folder == Folder::Archived) => {
+                tr(l, "移回收件匣", "Unarchive")
+            }
+            Action::ToggleArchive => tr(l, "封存", "Archive"),
+            Action::Delete => tr(l, "刪除", "Delete"),
+        }
+    }
+
+    fn clamp_scroll(&mut self, lay: &Layout) {
+        self.scroll = self.scroll.clamp(0, lay.bar.max());
+    }
+
+    pub fn hit(&self, x: i32, y: i32, panel: Rect, dpi: u32, measure: &dyn Measure) -> Option<InboxHit> {
+        // An open menu takes the pointer.
+        if let Some((_, fl)) = &self.menu {
+            return fl.item_at(x, y, dpi).map(InboxHit::MenuItem);
+        }
+        let lay = self.layout(panel, dpi, measure);
+        if let Some((f, _)) = lay.filters.iter().find(|(_, r)| r.contains(x, y)) {
+            return Some(InboxHit::Filter(*f));
+        }
+        if lay.read_all.contains(x, y) {
+            return Some(InboxHit::MenuButton(Menu::Bulk));
+        }
+        if lay.refresh.contains(x, y) {
+            return Some(InboxHit::Refresh);
+        }
+        if lay.search.contains(x, y) {
+            return Some(InboxHit::Search);
+        }
+        if lay.source_btn.contains(x, y) {
+            return Some(InboxHit::MenuButton(Menu::Source));
+        }
+        if lay.level_btn.contains(x, y) {
+            return Some(InboxHit::MenuButton(Menu::Level));
+        }
+        if lay.bar.needed() && lay.bar.hit_area(dpi).contains(x, y) {
+            return Some(InboxHit::Scrollbar);
+        }
+        if self.selected_item().is_some() {
+            if let Some((a, _)) = lay.actions.iter().find(|(_, r)| r.contains(x, y)) {
+                return Some(InboxHit::Action(*a));
+            }
+        }
+        if lay.rows.contains(x, y) {
+            let idx = (y - lay.rows.y + self.scroll) / lay.row_h;
+            return Some(match self.items.get(idx.max(0) as usize) {
+                Some(n) if idx >= 0 => InboxHit::Row(n.id),
+                _ => InboxHit::List,
+            });
+        }
+        if lay.list.contains(x, y) {
+            return Some(InboxHit::List);
+        }
+        None
+    }
+
+    /// Acts on a completed click.
+    pub fn click(&mut self, hit: InboxHit) {
+        match hit {
+            InboxHit::Filter(f) if f != self.filter => {
+                self.filter = f;
+                self.reload();
+            }
+            InboxHit::MenuItem(i) => {
+                if let Some((menu, _)) = self.menu.take() {
+                    match menu {
+                        Menu::Source => {
+                            let sf = SOURCE_FILTERS[i.min(SOURCE_FILTERS.len() - 1)];
+                            if sf != self.source {
+                                self.source = sf;
+                                self.reload();
+                            }
+                        }
+                        Menu::Level => {
+                            let lv = LEVEL_FILTERS[i.min(LEVEL_FILTERS.len() - 1)];
+                            if lv != self.level {
+                                self.level = lv;
+                                self.reload();
+                            }
+                        }
+                        Menu::Bulk => match self.bulk_items().get(i).map(|b| b.0) {
+                            Some(Bulk::ReadAll) => self.commands.push(UiCommand::MarkAllRead),
+                            Some(Bulk::Archive) => {
+                                self.commands.push(UiCommand::ArchiveMatching(self.query()));
+                                self.selected = None;
+                            }
+                            Some(Bulk::Delete) => self.confirm_pending = true,
+                            None => {}
+                        },
+                        Menu::ConfirmDelete => {
+                            if i == 0 {
+                                self.commands.push(UiCommand::DeleteMatching(self.query()));
+                                self.selected = None;
+                            }
+                        }
+                    }
+                }
+            }
+            InboxHit::Filter(_) | InboxHit::MenuButton(_) | InboxHit::List | InboxHit::Search | InboxHit::Scrollbar => {
+            }
+            InboxHit::Refresh => self.commands.push(UiCommand::Load(self.query())),
+            InboxHit::Row(id) => {
+                self.selected = Some(id);
+                // Opening an unread notification marks it read, like a mail client.
+                if let Some(n) = self.items.iter_mut().find(|n| n.id == id) {
+                    if !n.read {
+                        n.read = true;
+                        self.commands.push(UiCommand::SetRead(vec![id], true));
+                    }
+                }
+            }
+            InboxHit::Action(a) => {
+                let Some(n) = self.selected_item().cloned() else { return };
+                let ids = vec![n.id];
+                self.commands.push(match a {
+                    Action::ToggleRead => UiCommand::SetRead(ids, !n.read),
+                    Action::TogglePin => UiCommand::SetPinned(ids, !n.pinned),
+                    Action::ToggleArchive if n.folder == Folder::Archived => UiCommand::Unarchive(ids),
+                    Action::ToggleArchive => UiCommand::Archive(ids),
+                    Action::Delete => UiCommand::Delete(ids),
+                });
+                if matches!(a, Action::Delete | Action::ToggleArchive) {
+                    self.selected = None;
+                }
+            }
+        }
+    }
+
+    pub fn wheel(&mut self, delta: i32, x: i32, y: i32, panel: Rect, dpi: u32, measure: &dyn Measure) -> bool {
+        let lay = self.layout(panel, dpi, measure);
+        if !lay.list.contains(x, y) && !lay.bar.hit_area(dpi).contains(x, y) {
+            return false;
+        }
+        let before = self.scroll;
+        self.scroll -= delta * scale(m::WHEEL_STEP, dpi) / 120;
+        self.clamp_scroll(&lay);
+        before != self.scroll
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &mut self,
+        f: &mut Frame,
+        panel: Rect,
+        dpi: u32,
+        t: &Theme,
+        measure: &dyn Measure,
+        hover: Option<InboxHit>,
+        pressed: Option<InboxHit>,
+    ) {
+        let l = self.lang;
+        let lay = self.layout(panel, dpi, measure);
+        self.clamp_scroll(&lay);
+        let s = |v| scale(v, dpi);
+        let state = |h: InboxHit| {
+            if pressed == Some(h) {
+                Interaction::Pressed
+            } else if hover == Some(h) {
+                Interaction::Hover
+            } else {
+                Interaction::Normal
+            }
+        };
+
+        // Command bar: filter segments + actions (doc §8.1 segmented, §9.1 subtle buttons).
+        for (fl, r) in &lay.filters {
+            let st = state(InboxHit::Filter(*fl));
+            if *fl == self.filter {
+                // Selected: a light fill, accent glyph and a short accent bar underneath.
+                let a = if st == Interaction::Pressed { 0.55 } else { 1.0 };
+                f.round_rect(*r, s(4) as f32, t.btn_hover_bg, a, None);
+                f.glyph(*r, fl.glyph(), 14, t.accent.base);
+                let bw = s(16);
+                f.round_rect(
+                    Rect::new(r.x + (r.w - bw) / 2, r.bottom() - s(3), bw, s(3)),
+                    s(1) as f32 + 0.5,
+                    t.accent.base,
+                    1.0,
+                    None,
+                );
+            } else {
+                widgets::icon_button(f, *r, fl.glyph(), st, t, dpi);
+            }
+        }
+        flyout::trigger(
+            f,
+            lay.read_all,
+            tr(l, "批次動作", "Bulk actions"),
+            state(InboxHit::MenuButton(Menu::Bulk)),
+            matches!(self.menu, Some((Menu::Bulk | Menu::ConfirmDelete, _))),
+            t,
+            dpi,
+        );
+        let div_x = lay.refresh.x - s(5);
+        f.rect(
+            Rect::new(div_x, lay.refresh.y + s(8), 1, lay.refresh.h - s(16)),
+            t.divider,
+            1.0,
+        );
+        widgets::subtle_button(
+            f,
+            lay.refresh,
+            tr(l, "重新整理", "Refresh"),
+            state(InboxHit::Refresh),
+            t,
+            dpi,
+        );
+
+        // Second bar.
+        let ph = tr(l, "搜尋標題與內容", "Search title and text");
+        self.search.paint(
+            f,
+            lay.search,
+            self.search_focus,
+            hover == Some(InboxHit::Search),
+            false,
+            ph,
+            t,
+            dpi,
+            measure,
+        );
+        let open = |m: Menu| matches!(self.menu, Some((x, _)) if x == m);
+        flyout::trigger(
+            f,
+            lay.source_btn,
+            self.source.label(l),
+            state(InboxHit::MenuButton(Menu::Source)),
+            open(Menu::Source),
+            t,
+            dpi,
+        );
+        flyout::trigger(
+            f,
+            lay.level_btn,
+            level_label(l, self.level),
+            state(InboxHit::MenuButton(Menu::Level)),
+            open(Menu::Level),
+            t,
+            dpi,
+        );
+        // Divider between the filter group and the actions (§9.1).
+        f.rect(
+            Rect::new(lay.read_all.x - s(5), lay.read_all.y + s(8), 1, lay.read_all.h - s(16)),
+            t.divider,
+            1.0,
+        );
+
+        // List.
+        widgets::card(f, lay.list, t, dpi);
+        let inner = lay.rows;
+        f.clip(Some(inner));
+        if self.items.is_empty() {
+            let filtered = self.source != SourceFilter::All || self.level.is_some() || !self.search.text().is_empty();
+            let msg = if self.loaded && filtered {
+                tr(l, "沒有符合篩選條件的通知", "Nothing matches the filters")
+            } else if self.loaded {
+                tr(l, "沒有通知", "No notifications")
+            } else {
+                tr(l, "載入中…", "Loading…")
+            };
+            f.text(inner, msg, Font::Body, t.text_muted, Align::Center);
+        }
+        let now = now_unix();
+        let pad = s(14);
+        let first = (self.scroll / lay.row_h).max(0) as usize;
+        let visible = (inner.h / lay.row_h + 2) as usize;
+        for (i, n) in self.items.iter().enumerate().skip(first).take(visible) {
+            let y = inner.y + i as i32 * lay.row_h - self.scroll;
+            let row = Rect::new(inner.x, y, inner.w, lay.row_h);
+            let selected = self.selected == Some(n.id);
+            if selected {
+                f.rect(row, t.accent.tint(t.dark), 1.0);
+                f.pill(
+                    Rect::new(row.x + s(3), row.y + (row.h - s(16)) / 2, s(3).max(2), s(16)),
+                    t.accent.base,
+                    1.0,
+                );
+            } else if hover == Some(InboxHit::Row(n.id)) {
+                f.rect(row, t.overlay, t.rail_alphas().0 * 0.6);
+            }
+            let dot_x = row.x + pad + s(4);
+            f.circle(
+                dot_x as f32,
+                (row.y + s(20)) as f32,
+                s(4) as f32,
+                severity_color(t, n.severity),
+                1.0,
+            );
+            let tx = row.x + pad + s(16);
+            let time = when(l, n.received_at, now, self.utc_offset);
+            let time_w = measure.text_width(&time, Font::Caption);
+            let right = row.right() - pad;
+            f.text(
+                Rect::new(right - time_w, row.y + s(10), time_w, s(20)),
+                &time,
+                Font::Caption,
+                t.text_muted,
+                Align::Right,
+            );
+            let mut title_right = right - time_w - s(8);
+            if n.pinned {
+                f.glyph(
+                    Rect::new(title_right - s(16), row.y + s(10), s(16), s(20)),
+                    '\u{E718}',
+                    12,
+                    t.text_muted,
+                );
+                title_right -= s(20);
+            }
+            let title_font = if n.read { Font::Body } else { Font::BodyStrong };
+            let title_color = if n.read { t.text_secondary } else { t.text_bright };
+            f.text(
+                Rect::new(tx, row.y + s(10), (title_right - tx).max(0), s(20)),
+                &n.title,
+                title_font,
+                title_color,
+                Align::Left,
+            );
+            let snippet = format!("{} · {}  {}", source_label(l, n.source), n.origin, first_line(&n.body));
+            f.text(
+                Rect::new(tx, row.y + s(32), (right - tx).max(0), s(18)),
+                snippet,
+                Font::Caption,
+                t.text_muted,
+                Align::Left,
+            );
+            if i + 1 < self.items.len() {
+                f.rect(
+                    Rect::new(row.x + pad, row.bottom() - 1, row.w - 2 * pad, 1),
+                    t.divider,
+                    1.0,
+                );
+            }
+        }
+        f.clip(None);
+        let active = self.grab.is_some() || hover == Some(InboxHit::Scrollbar);
+        lay.bar.paint(f, self.scroll, active, t, dpi);
+
+        // Detail pane.
+        if lay.detail.w <= 0 {
+            return;
+        }
+        widgets::card(f, lay.detail, t, dpi);
+        let d = lay.detail;
+        let pad = s(m::CARD_PAD);
+        let Some(n) = self.selected_item().cloned() else {
+            f.text(
+                d,
+                tr(l, "選擇一則通知以檢視內容", "Select a notification"),
+                Font::Body,
+                t.text_muted,
+                Align::Center,
+            );
+            return;
+        };
+        f.clip(Some(d.inflate(-1)));
+        let w = d.w - 2 * pad;
+        f.text(
+            Rect::new(d.x + pad, d.y + s(14), w, s(26)),
+            &n.title,
+            Font::CardTitle,
+            t.text_primary,
+            Align::Left,
+        );
+        let meta1 = format!(
+            "{}  ·  {}",
+            full_time(n.received_at, self.utc_offset),
+            severity_label(l, n.severity)
+        );
+        let meta2 = format!("{} · {}", source_label(l, n.source), n.origin);
+        f.circle(
+            (d.x + pad + s(4)) as f32,
+            (d.y + s(54)) as f32,
+            s(4) as f32,
+            severity_color(t, n.severity),
+            1.0,
+        );
+        f.text(
+            Rect::new(d.x + pad + s(14), d.y + s(44), w - s(14), s(20)),
+            meta1,
+            Font::Caption,
+            t.text_muted,
+            Align::Left,
+        );
+        f.text(
+            Rect::new(d.x + pad, d.y + s(66), w, s(20)),
+            meta2,
+            Font::Caption,
+            t.text_muted,
+            Align::Left,
+        );
+        for (a, r) in &lay.actions {
+            let primary = false;
+            widgets::button(
+                f,
+                *r,
+                self.action_label(*a),
+                primary,
+                state(InboxHit::Action(*a)),
+                t,
+                dpi,
+            );
+        }
+        let body_y = d.y + s(150);
+        f.rect(Rect::new(d.x + pad, body_y - s(12), w, 1), t.divider, 1.0);
+        let body = if n.body.trim().is_empty() {
+            tr(l, "（沒有內容）", "(no content)").to_string()
+        } else {
+            n.body.clone()
+        };
+        f.paragraph(
+            Rect::new(d.x + pad, body_y, w, (d.bottom() - body_y - pad).max(0)),
+            body,
+            Font::Body,
+            t.text_secondary,
+        );
+        f.clip(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nlm_core::notification::Source;
+    use nlm_fluent::frame::{ApproxMeasure, Op};
+    use nlm_fluent::theme::Accent;
+
+    fn n(id: i64, read: bool) -> Notification {
+        Notification {
+            id,
+            received_at: 1_800_000_000,
+            source: Source::Smtp,
+            origin: "192.168.137.92".into(),
+            severity: Severity::Warning,
+            title: format!("n{id}"),
+            body: "\n  Disk 3 SMART warning\nmore".into(),
+            tags: vec![],
+            folder: Folder::Inbox,
+            read,
+            pinned: false,
+            read_at: None,
+            archived_at: None,
+            dedupe_key: None,
+        }
+    }
+
+    const PANEL: Rect = Rect::new(195, 0, 945, 860);
+
+    #[test]
+    fn bulk_actions_use_the_filters_and_confirm_deletes() {
+        let m = ApproxMeasure { dpi: 96 };
+        let mut p = InboxPage::new(Lang::Zh, 0);
+        let now = std::time::Instant::now();
+        p.level = Some(Severity::Warning);
+        p.commands.clear();
+        let lay = p.layout(PANEL, 96, &m);
+        let b = lay.read_all;
+        assert_eq!(
+            p.hit(b.x + 5, b.y + 5, PANEL, 96, &m),
+            Some(InboxHit::MenuButton(Menu::Bulk))
+        );
+        // Archive: what the filters show.
+        p.toggle_menu(Menu::Bulk, PANEL, 96, &m, now);
+        p.click(InboxHit::MenuItem(1));
+        assert!(matches!(
+            p.commands.pop(),
+            Some(UiCommand::ArchiveMatching(q)) if q.min_severity == Some(Severity::Warning)
+        ));
+        // Delete asks first; "cancel" (over the button) does nothing.
+        p.toggle_menu(Menu::Bulk, PANEL, 96, &m, now);
+        p.click(InboxHit::MenuItem(2));
+        assert!(p.confirm_pending && p.commands.is_empty());
+        p.confirm_pending = false;
+        p.toggle_menu(Menu::ConfirmDelete, PANEL, 96, &m, now);
+        p.click(InboxHit::MenuItem(1));
+        assert!(p.commands.is_empty());
+        p.toggle_menu(Menu::ConfirmDelete, PANEL, 96, &m, now);
+        p.click(InboxHit::MenuItem(0));
+        assert!(matches!(p.commands.pop(), Some(UiCommand::DeleteMatching(_))));
+        // In the archive there is nothing to archive.
+        p.filter = Filter::Archived;
+        assert_eq!(p.bulk_items().len(), 2);
+    }
+
+    #[test]
+    fn filters_and_search_build_the_query() {
+        let m = ApproxMeasure { dpi: 96 };
+        let mut p = InboxPage::new(Lang::Zh, 0);
+        p.commands.clear();
+        let now = std::time::Instant::now();
+        let lay = p.layout(PANEL, 96, &m);
+        // Source menu: the trigger opens it with "all" over the button; choosing acts.
+        let b = lay.source_btn;
+        assert_eq!(
+            p.hit(b.x + 5, b.y + 5, PANEL, 96, &m),
+            Some(InboxHit::MenuButton(Menu::Source))
+        );
+        p.toggle_menu(Menu::Source, PANEL, 96, &m, now);
+        assert!(p.menu_open());
+        let (_, fl) = p.menu.as_ref().unwrap();
+        assert!(
+            fl.rect().contains(b.x + 5, b.y + b.h / 2),
+            "the selected item lies over the button"
+        );
+        // Everything outside the menu is inert while it is open.
+        assert_eq!(p.hit(lay.refresh.x + 2, lay.refresh.y + 2, PANEL, 96, &m), None);
+        let r = fl.rect();
+        let syslog_y = r.y + 4 + 2 * 28 + 10;
+        assert_eq!(p.hit(r.x + 10, syslog_y, PANEL, 96, &m), Some(InboxHit::MenuItem(2)));
+        p.click(InboxHit::MenuItem(2));
+        assert!(!p.menu_open());
+        p.toggle_menu(Menu::Level, PANEL, 96, &m, now);
+        p.click(InboxHit::MenuItem(3));
+        // Escape closes an open menu without choosing.
+        p.toggle_menu(Menu::Level, PANEL, 96, &m, now);
+        p.key(&Key::Escape);
+        assert!(!p.menu_open());
+        assert_eq!(p.level, Some(Severity::Error));
+        let lay = p.layout(PANEL, 96, &m);
+        let (x, y) = (lay.search.x + 5, lay.search.y + 5);
+        assert_eq!(p.hit(x, y, PANEL, 96, &m), Some(InboxHit::Search));
+        assert!(p.pointer_down(Some(InboxHit::Search), x, y, PANEL, 96, &m));
+        p.key(&Key::Paste("RAID".into()));
+        let Some(UiCommand::Load(q)) = p.commands.last() else {
+            panic!()
+        };
+        assert_eq!(q.sources, vec![Source::Syslog]);
+        assert_eq!(q.min_severity, Some(Severity::Error));
+        assert_eq!(q.text.as_deref(), Some("RAID"));
+        assert_eq!(q.folder, Some(Folder::Inbox));
+        // Escape clears the search, then leaves the box.
+        p.key(&Key::Escape);
+        assert_eq!(p.query().text, None);
+        p.key(&Key::Escape);
+        assert!(!p.search_focus);
+        p.set_data(vec![]);
+        let mut f = Frame::default();
+        let t = Theme::new(true, Accent::default());
+        p.paint(&mut f, PANEL, 96, &t, &m, None, None);
+        let texts: Vec<String> = f
+            .ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::Text(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "沒有符合篩選條件的通知"), "{texts:?}");
+    }
+
+    #[test]
+    fn scrollbar_drag_and_rows_clear_of_it() {
+        let m = ApproxMeasure { dpi: 96 };
+        let mut p = InboxPage::new(Lang::Zh, 0);
+        p.set_data((1..=60).map(|i| n(i, true)).collect());
+        let lay = p.layout(PANEL, 96, &m);
+        assert!(lay.bar.needed());
+        assert!(
+            lay.rows.right() <= lay.bar.track.x - 2,
+            "rows stop before the scrollbar"
+        );
+        let tr = lay.bar.track;
+        let (x, y) = (tr.x + tr.w / 2, tr.bottom() - 5);
+        assert_eq!(p.hit(x, y, PANEL, 96, &m), Some(InboxHit::Scrollbar));
+        // Press low on the track: jumps down; dragging to the top returns to 0.
+        p.pointer_down(Some(InboxHit::Scrollbar), x, y, PANEL, 96, &m);
+        assert!(p.scroll > 0 && p.dragging());
+        p.drag(x, tr.y - 100, PANEL, 96, &m);
+        assert_eq!(p.scroll, 0);
+        p.drag(x, tr.bottom() + 100, PANEL, 96, &m);
+        assert_eq!(p.scroll, lay.bar.max());
+        p.release();
+        assert!(!p.dragging());
+        // The last row is fully reachable.
+        let last = lay.rows.y + 59 * lay.row_h - p.scroll;
+        assert!(last + lay.row_h <= lay.rows.bottom() + 1);
+    }
+
+    #[test]
+    fn civil_time() {
+        // 2026-11-21 07:27 UTC = 15:27 in Taipei (+8).
+        assert_eq!(full_time(1_795_246_020, 8 * 3600), "2026-11-21 15:27");
+        assert_eq!(full_time(951_782_400, 0), "2000-02-29 00:00");
+        assert_eq!(full_time(0, 0), "1970-01-01 00:00");
+        assert_eq!(when(Lang::Zh, 100, 130, 0), "剛剛");
+        assert_eq!(when(Lang::En, 0, 7200, 0), "2 h ago");
+    }
+
+    #[test]
+    fn selecting_marks_read_and_actions_emit_commands() {
+        let m = ApproxMeasure { dpi: 96 };
+        let mut p = InboxPage::new(Lang::Zh, 0);
+        assert!(matches!(p.commands.drain(..).next(), Some(UiCommand::Load(_))));
+        p.set_data(vec![n(5, false), n(4, true)]);
+        let lay = p.layout(PANEL, 96, &m);
+        let row0 = (lay.list.x + 20, lay.list.y + 10);
+        assert_eq!(p.hit(row0.0, row0.1, PANEL, 96, &m), Some(InboxHit::Row(5)));
+        p.click(InboxHit::Row(5));
+        assert_eq!(p.commands, vec![UiCommand::SetRead(vec![5], true)]);
+        p.commands.clear();
+        let lay = p.layout(PANEL, 96, &m);
+        let (a, r) = lay.actions[0];
+        assert_eq!(a, Action::ToggleRead);
+        assert_eq!(
+            p.hit(r.x + 2, r.y + 2, PANEL, 96, &m),
+            Some(InboxHit::Action(Action::ToggleRead))
+        );
+        p.click(InboxHit::Action(Action::ToggleRead));
+        assert_eq!(p.commands, vec![UiCommand::SetRead(vec![5], false)]);
+        p.click(InboxHit::Action(Action::Delete));
+        assert_eq!(p.commands.last(), Some(&UiCommand::Delete(vec![5])));
+        assert!(p.selected.is_none());
+    }
+
+    #[test]
+    fn filter_switch_reloads_and_paints() {
+        let m = ApproxMeasure { dpi: 96 };
+        let mut p = InboxPage::new(Lang::En, 0);
+        p.commands.clear();
+        p.click(InboxHit::Filter(Filter::Archived));
+        assert!(matches!(&p.commands[0], UiCommand::Load(q) if q.folder == Some(Folder::Archived)));
+        let theme = Theme::new(true, Accent::default());
+        let mut f = Frame::default();
+        p.paint(&mut f, PANEL, 96, &theme, &m, None, None);
+        assert!(f.ops.iter().any(|o| matches!(o, Op::Text(t) if t.text == "Loading…")));
+        p.set_data((0..100).map(|i| n(i, true)).collect());
+        assert!(p.wheel(-120, PANEL.x + 60, 300, PANEL, 96, &m));
+        let mut f = Frame::default();
+        p.paint(&mut f, PANEL, 96, &theme, &m, None, None);
+        assert!(f
+            .ops
+            .iter()
+            .any(|o| matches!(o, Op::Text(t) if t.text.contains("SMTP · 192.168.137.92  Disk 3 SMART warning"))));
+    }
+}

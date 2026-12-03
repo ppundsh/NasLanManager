@@ -1,0 +1,28 @@
+# Build output
+*.pdb
+*.ilk
+*.old
+*.tmp
+/target
+/dist
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
+
+# Local data, logs and diagnostics (may contain this machine's addresses)
+*.db
+*.db-wal
+*.db-shm
+*.log
+/logs
+/scripts/diag-network.txt
+/_to_delete
+
+# Private maintainer notes (release / YubiKey procedures), as in cbxshell-rs
+/private/
+
+# Signing keys and secrets: never in the repository
+*.key
+*.minisign
+.env

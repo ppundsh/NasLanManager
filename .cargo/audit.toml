@@ -1,0 +1,8 @@
+# cargo audit settings (docs/security-review.zh-TW.md, CVE / advisory check).
+[advisories]
+ignore = [
+    # rsa: Marvin attack (timing of PKCS#1 v1.5 decryption). nlm-service uses the crate only
+    # to generate the receivers' self-signed key (tls.rs rsa_key); it never decrypts or signs
+    # with it. TLS handshakes run in rustls / SChannel. Re-check when rsa 0.10 is adopted.
+    "RUSTSEC-2023-0071",
+]

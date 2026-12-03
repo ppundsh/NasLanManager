@@ -1,0 +1,799 @@
+//! nlm-cli [--dev] <command>
+//!
+//!   status                     service version, data folder, counts
+//!   list [--unread] [--archived] [--text <s>] [--limit <n>]
+//!   show <id>                  one notification (JSON)
+//!   read <id>... | unread <id>... | pin <id>... | archive <id>... | delete <id>...
+//!   read-all
+//!   retention                  apply the retention policy now
+//!   test <title> [body]        create a test notification (elevated prompt)
+//!   config                     print the configuration (JSON)
+//!   config set <file.json>     replace the configuration (elevated prompt)
+//!   dhcp                       state of the DHCP server for the direct link
+//!   smtp                       state of the e-mail receiver
+//!   smtp password <pw> | --clear   set / clear its login password (elevated)
+//!   syslog                     state of the syslog receiver
+//!   snmp                       state of the SNMP trap receiver
+//!   snmp password auth|priv <pw> | --clear   set / clear the SNMPv3 passwords (elevated)
+//!   snmp send-test <host> [port] [community] [text]   send a v2c test trap (no service needed)
+//!   snmp send-test-v3 <host> <port> <user> <none|md5|sha> <authpw|-> <none|des|aes> <privpw|->
+//!                     [text] [--twice]   an SNMPv3 test trap (--twice: send it again, a replay)
+//!   webhook                    state of the webhook receiver
+//!   webhook token <t> | --generate | --clear   set the webhook token (elevated; --generate
+//!                              prints a new random one)
+//!   forward                    forwarding channels: queued, sent, failed, last error
+//!   forward test <channel>     send a test message through a saved channel now
+//!   forward retry [channel]    queue failed deliveries again
+//!   forward secret <channel> <value> | --clear   password / token / webhook URL (elevated)
+//!   ups                        UPS state (NUT): values, link, countdown
+//!   ups test <host> [port] [ups] [user] [password]   connect, check the login, list UPS
+//!   ups scan <prefix>          NUT servers in prefix.1–254 (e.g. 192.168.137)
+//!   ups commands | ups run <cmd> [--grant <pid>]   instant commands of the UPS (run: elevated;
+//!                              --grant lets process <pid>, the control center, run further
+//!                              commands without UAC until 15 minutes pass unused)
+//!   ups history [hours]        samples and statistics (default 24 h)
+//!   ups cancel                 cancel the low-battery countdown
+//!   ups password <pw> | --clear   the NUT password (elevated)
+//!   nas | nas refresh          NAS status (QNAP) / read it now
+//!   nas test <url> [user|-] [password]   log in and read once (omitted / "-": the stored one)
+//!   nas user <name> | --clear     the NAS user name (elevated; encrypted store)
+//!   nas probe                     save the answers of read-only NAS requests to the log
+//!                                 folder (elevated; for adding NAS details)
+//!   nas password <pw> | --clear   the NAS password (elevated)
+//!   update | update download   latest release / download and verify its installer
+//!   cert                       the receivers' TLS certificate
+//!   cert renew [--result <file>]   replace it now (elevated; --result for the control center)
+//!   network [state]            network changes made by NasLanManager
+//!   network apply              switch the network to the configured mode (elevated)
+//!   network revert             mode off and undo every change (elevated)
+//!   network apply-config <file.json> [--result <file>]
+//!                              save the configuration and apply it in one go (elevated; the
+//!                              control center runs this through UAC and reads --result). A
+//!                              top-level "smtp_password", "snmp_auth_password",
+//!                              "snmp_priv_password", "webhook_token", "ups_password" or
+//!                              "nas_username", "nas_password" (string, or null to
+//!                              clear), and "forward_secrets" ({"<channel>": value or
+//!                              null}), are stored in the encrypted store first and never in
+//!                              the configuration.
+//!   watch                      print events as they arrive
+//!   sbom [--text]              software bill of materials: CycloneDX 1.5 JSON (or a table);
+//!                              no service needed
+//!   net [--json] [--en]        read-only network report (adapters, ICS, UDP 67, NetNat);
+//!                              runs locally, no service needed
+//!   net ics-off | ics-restore | dhcp-poc …   M1 tools (`nlm-cli net help`)
+//!
+//! `--dev` talks to `nlm-service --console` instead of the installed service.
+
+mod net;
+
+use nlm_core::notification::{Folder, Query, Severity};
+use nlm_ipc::{Request, Response, TestNotification};
+
+fn usage() -> ! {
+    eprintln!(
+        "{}",
+        include_str!("main.rs")
+            .lines()
+            .take_while(|l| l.starts_with("//!"))
+            .map(|l| l.trim_start_matches("//!").trim_start_matches(' '))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    std::process::exit(2)
+}
+
+fn ids(args: &[String]) -> Vec<i64> {
+    let v: Vec<i64> = args.iter().filter_map(|a| a.parse().ok()).collect();
+    if v.is_empty() {
+        usage()
+    }
+    v
+}
+
+fn build_request(args: &[String]) -> Request {
+    let Some(cmd) = args.first() else { usage() };
+    let rest = &args[1..];
+    match cmd.as_str() {
+        "status" => Request::Status,
+        "list" => {
+            let mut q = Query::default();
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--unread" => q.unread_only = true,
+                    "--archived" => q.folder = Some(Folder::Archived),
+                    "--all" => q.folder = None,
+                    "--text" => q.text = it.next().cloned(),
+                    "--limit" => q.limit = it.next().and_then(|v| v.parse().ok()).unwrap_or(q.limit),
+                    _ => usage(),
+                }
+            }
+            Request::List(q)
+        }
+        "show" => Request::Get { id: ids(rest)[0] },
+        "read" => Request::SetRead {
+            ids: ids(rest),
+            read: true,
+        },
+        "unread" => Request::SetRead {
+            ids: ids(rest),
+            read: false,
+        },
+        "pin" => Request::SetPinned {
+            ids: ids(rest),
+            pinned: true,
+        },
+        "archive" => Request::Archive { ids: ids(rest) },
+        "delete" => Request::Delete { ids: ids(rest) },
+        "read-all" => Request::MarkAllRead,
+        "retention" => Request::ApplyRetention,
+        "config" => match rest.first().map(String::as_str) {
+            None => Request::GetConfig,
+            Some("set") => {
+                let path = rest.get(1).unwrap_or_else(|| usage());
+                let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                    eprintln!("error: {path}: {e}");
+                    std::process::exit(1)
+                });
+                Request::SetConfig(parse_config(&text).unwrap_or_else(|e| {
+                    eprintln!("error: {path}: {e}");
+                    std::process::exit(1)
+                }))
+            }
+            _ => usage(),
+        },
+        "syslog" => Request::SyslogStatus,
+        "ups" => match rest.first().map(String::as_str) {
+            None => Request::UpsStatus,
+            Some("test") => Request::UpsTest {
+                host: rest.get(1).cloned().unwrap_or_else(|| usage()),
+                port: rest.get(2).and_then(|p| p.parse().ok()).unwrap_or(3493),
+                ups: rest.get(3).cloned().unwrap_or_default(),
+                username: rest.get(4).cloned().unwrap_or_default(),
+                password: rest.get(5).cloned(),
+            },
+            Some("scan") => Request::UpsScan(rest.get(1).cloned().unwrap_or_else(|| usage())),
+            Some("commands") => Request::UpsCommands,
+            Some("run") => Request::UpsRun(rest.get(1).cloned().unwrap_or_else(|| usage())),
+            Some("history") => Request::UpsHistory {
+                hours: rest.get(1).and_then(|h| h.parse().ok()).unwrap_or(24),
+                max: 60,
+            },
+            Some("cancel") => Request::CancelShutdown,
+            Some("password") => match rest.get(1).map(String::as_str) {
+                Some("--clear") => Request::SetUpsPassword(None),
+                Some(p) => Request::SetUpsPassword(Some(p.to_string())),
+                None => usage(),
+            },
+            _ => usage(),
+        },
+        "nas" => match rest.first().map(String::as_str) {
+            None => Request::NasStatus,
+            Some("refresh") => Request::NasRefresh,
+            Some("test") => Request::NasTest {
+                url: rest.get(1).cloned().unwrap_or_else(|| usage()),
+                username: rest.get(2).filter(|u| *u != "-").cloned(),
+                password: rest.get(3).cloned(),
+                verify_tls: false,
+            },
+            Some("probe") => Request::NasProbe,
+            Some("user") => match rest.get(1).map(String::as_str) {
+                Some("--clear") => Request::SetNasUsername(None),
+                Some(u) => Request::SetNasUsername(Some(u.to_string())),
+                None => usage(),
+            },
+            Some("password") => match rest.get(1).map(String::as_str) {
+                Some("--clear") => Request::SetNasPassword(None),
+                Some(p) => Request::SetNasPassword(Some(p.to_string())),
+                None => usage(),
+            },
+            _ => usage(),
+        },
+        "update" => match rest.first().map(String::as_str) {
+            None => Request::UpdateCheck,
+            Some("download") => Request::UpdateDownload,
+            _ => usage(),
+        },
+        "forward" => match (rest.first().map(String::as_str), rest.get(1), rest.get(2)) {
+            (None, _, _) => Request::ForwardStatus,
+            (Some("test"), Some(id), _) => Request::TestChannel(id.clone()),
+            (Some("retry"), id, _) => Request::RetryDeliveries(id.cloned()),
+            (Some("secret"), Some(id), Some(v)) => Request::SetChannelSecret {
+                channel: id.clone(),
+                secret: (v != "--clear").then(|| v.clone()),
+            },
+            _ => usage(),
+        },
+        "webhook" => match (rest.first().map(String::as_str), rest.get(1).map(String::as_str)) {
+            (None, _) => Request::WebhookStatus,
+            (Some("token"), Some("--clear")) => Request::SetWebhookToken(None),
+            (Some("token"), Some("--generate")) => {
+                let t = nlm_core::token::random_token();
+                println!("token     {t}");
+                Request::SetWebhookToken(Some(t))
+            }
+            (Some("token"), Some(t)) => Request::SetWebhookToken(Some(t.to_string())),
+            _ => usage(),
+        },
+        "snmp" => match (
+            rest.first().map(String::as_str),
+            rest.get(1).map(String::as_str),
+            rest.get(2),
+        ) {
+            (None, _, _) => Request::SnmpStatus,
+            (Some("password"), Some(which @ ("auth" | "priv")), Some(p)) => {
+                let v = Some((p != "--clear").then(|| p.clone()));
+                if which == "auth" {
+                    Request::SetSnmpPasswords { auth: v, privacy: None }
+                } else {
+                    Request::SetSnmpPasswords { auth: None, privacy: v }
+                }
+            }
+            _ => usage(),
+        },
+        "cert" => match rest.first().map(String::as_str) {
+            None => Request::Certificate,
+            Some("renew") => Request::RenewCertificate,
+            _ => usage(),
+        },
+        "dhcp" => Request::DhcpStatus,
+        "smtp" => match (rest.first().map(String::as_str), rest.get(1).map(String::as_str)) {
+            (None, _) => Request::SmtpStatus,
+            (Some("password"), Some("--clear")) => Request::SetSmtpPassword(None),
+            (Some("password"), Some(p)) => Request::SetSmtpPassword(Some(p.to_string())),
+            _ => usage(),
+        },
+        "network" => match rest.first().map(String::as_str) {
+            Some("apply") => Request::ApplyNetwork,
+            Some("revert") => Request::RevertNetwork,
+            Some("state") | None => Request::NetworkJournal,
+            Some("report") => Request::NetworkReport,
+            // The configuration part; run() then sends ApplyNetwork on the same connection.
+            Some("apply-config") => {
+                let path = rest.get(1).unwrap_or_else(|| usage());
+                let text = config_text(args).unwrap_or_else(|e| {
+                    eprintln!("error: {path}: {e}");
+                    std::process::exit(1)
+                });
+                Request::SetConfig(parse_config(&text).unwrap_or_else(|e| {
+                    eprintln!("error: {path}: {e}");
+                    std::process::exit(1)
+                }))
+            }
+            _ => usage(),
+        },
+        "test" => Request::Inject(TestNotification {
+            title: rest.first().cloned().unwrap_or_else(|| usage()),
+            body: rest.get(1).cloned().unwrap_or_default(),
+            severity: Severity::Info,
+        }),
+        "watch" => Request::Subscribe,
+        _ => usage(),
+    }
+}
+
+/// The optional passwords of an apply-config file ("smtp_password", "snmp_auth_password",
+/// "snmp_priv_password"): Some(Some(p)) set, Some(None) clear, None leave as it is.
+#[cfg_attr(not(windows), allow(dead_code))]
+/// The `network apply-config` file, read once: the request and the secrets come from the
+/// same bytes. With `--sha256 <hex>` (the control center passes the hash of what it wrote
+/// before asking for UAC) other bytes are refused, so a file swapped while the prompt was
+/// shown is not applied (docs/security-review.zh-TW.md M2). Not a reparse point, at most 4 MB.
+fn config_text(args: &[String]) -> Result<String, String> {
+    static TEXT: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        let path = args.get(2).ok_or("no file")?;
+        let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("not a regular file".into());
+        }
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err("file too large".into());
+        }
+        if let Some(want) = args
+            .windows(2)
+            .find(|w| w[0] == "--sha256")
+            .map(|w| w[1].to_ascii_lowercase())
+        {
+            if nlm_core::update_core::hex(&nlm_core::update_core::sha256(&bytes)) != want {
+                return Err("the file changed after it was written; nothing applied".into());
+            }
+        }
+        String::from_utf8(bytes).map_err(|e| e.to_string())
+    })
+    .clone()
+}
+
+/// Writes the `--result` file for the control center: a new file only (an existing file,
+/// link or junction at that name is refused, not followed: we run elevated, M2).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn write_result(path: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    f.write_all(text.as_bytes())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rest_passwords(args: &[String]) -> [Option<Option<String>>; 7] {
+    let text = config_text(args).unwrap_or_default();
+    [
+        "smtp_password",
+        "snmp_auth_password",
+        "snmp_priv_password",
+        "webhook_token",
+        "ups_password",
+        "nas_username",
+        "nas_password",
+    ]
+    .map(|k| password_field(&text, k))
+}
+
+/// "forward_secrets" of an apply-config file: channel id → Some(value) / None (clear).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn forward_secrets(args: &[String]) -> Vec<(String, Option<String>)> {
+    let text = args
+        .get(2)
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .unwrap_or_default();
+    forward_secrets_in(&text)
+}
+
+fn forward_secrets_in(text: &str) -> Vec<(String, Option<String>)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    let Some(map) = v.get("forward_secrets").and_then(|m| m.as_object()) else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(k, v)| match v {
+            serde_json::Value::Null => Some((k.clone(), None)),
+            serde_json::Value::String(s) => Some((k.clone(), Some(s.clone()))),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn password_field(text: &str, key: &str) -> Option<Option<String>> {
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    match v.get(key)? {
+        serde_json::Value::Null => Some(None),
+        serde_json::Value::String(s) => Some(Some(s.clone())),
+        _ => None,
+    }
+}
+
+/// Unknown fields are ignored by the configuration's serde defaults, so a wrong file (for
+/// example an IPC response) would silently reset everything: check the shape first.
+fn parse_config(text: &str) -> Result<nlm_core::config::AppConfig, String> {
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+    let obj = v.as_object().ok_or("not a JSON object")?;
+    if !obj.contains_key("network") || !obj.contains_key("retention") {
+        return Err(
+            "not a configuration file (expected \"network\" and \"retention\" at the top level; \
+                    use the output of `nlm-cli config`)"
+                .into(),
+        );
+    }
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn print(resp: &Response) {
+    match resp {
+        Response::Dhcp(st) => print!("{}", st.render(now_unix())),
+        Response::Smtp(st) => print!("{}", st.render(now_unix() as i64)),
+        Response::Syslog(st) | Response::Snmp(st) | Response::Webhook(st) => print!("{}", st.render(now_unix() as i64)),
+        Response::Certificate(Some(c)) => print!("{}", c.render(now_unix() as i64)),
+        Response::Forward(st) => print!("{}", st.render(now_unix() as i64)),
+        Response::Ups(st) => print!("{}", st.render(now_unix() as i64)),
+        Response::Nas(st) => print!("{}", st.render(now_unix() as i64)),
+        Response::Names(v) if v.is_empty() => println!("(none)"),
+        Response::Names(v) => v.iter().for_each(|n| println!("{n}")),
+        Response::UpsHistory { samples, stats } => {
+            let f = |x: Option<f64>| x.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+            println!(
+                "samples {}  input V min {} max {} avg {}  load max {} avg {}  charge min {}  outages {} ({} s on battery)",
+                stats.samples,
+                f(stats.min_input_voltage),
+                f(stats.max_input_voltage),
+                f(stats.avg_input_voltage),
+                f(stats.max_load),
+                f(stats.avg_load),
+                f(stats.min_charge),
+                stats.outages,
+                stats.on_battery_secs
+            );
+            for s in samples {
+                println!(
+                    "{}  {:<10} in {:>6} load {:>5} charge {:>5}",
+                    s.ts,
+                    s.status,
+                    f(s.input_voltage),
+                    f(s.load),
+                    f(s.charge)
+                );
+            }
+        }
+        Response::Update(i) => {
+            println!("current   {}", i.current);
+            println!("latest    {}{}", i.latest, if i.newer { "  (newer)" } else { "" });
+            if !i.url.is_empty() {
+                println!("installer {}", i.url);
+            }
+            println!(
+                "approval  {}",
+                match (i.approval_required, i.approved) {
+                    (false, _) => "not required by this build",
+                    (true, true) => "present (verified after download)",
+                    (true, false) => "MISSING: will not install",
+                }
+            );
+            if !i.page.is_empty() {
+                println!("page      {}", i.page);
+            }
+        }
+        Response::UpdateReady(p) => println!("verified installer: {p}"),
+        Response::Certificate(None) => println!("no certificate yet (made when a receiver first uses TLS)"),
+        Response::NetworkChanges(v) => {
+            if v.is_empty() {
+                println!("no change needed");
+            }
+            for line in v {
+                println!("{line}");
+            }
+        }
+        Response::NetReport(r) => print!("{}", r.render(true)),
+        Response::Journal(j) => {
+            if j.steps.is_empty() {
+                println!("no network changes by NasLanManager");
+            }
+            for s in &j.steps {
+                println!("{}", s.describe(true));
+            }
+        }
+        // The configuration itself, so `config set` can read the file back.
+        Response::Config(c) => println!("{}", serde_json::to_string_pretty(c).unwrap_or_default()),
+        Response::Notifications(list) => {
+            for n in list {
+                let flags = format!("{}{}", if n.read { ' ' } else { '*' }, if n.pinned { 'P' } else { ' ' });
+                println!(
+                    "{:>6} {flags} {:<8} {:<7} {}  {}",
+                    n.id,
+                    format!("{:?}", n.severity).to_lowercase(),
+                    n.source,
+                    n.received_at,
+                    n.title
+                );
+            }
+        }
+        other => println!("{}", serde_json::to_string_pretty(other).unwrap_or_default()),
+    }
+}
+
+#[cfg(windows)]
+async fn run(dev: bool, args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    // A mistyped command is reported as such, not as "cannot reach the service".
+    let req = build_request(&args);
+    let pipe = nlm_ipc::pipe::connect(&nlm_ipc::pipe::pipe_name(dev))
+        .await
+        .map_err(|e| {
+            format!(
+                "cannot reach the service ({e}). Is it running? {}",
+                if dev {
+                    "(nlm-service --console)"
+                } else {
+                    "(services.msc → NasLanManager)"
+                }
+            )
+        })?;
+    let mut client = nlm_ipc::Client::new(pipe);
+    client
+        .call(Request::Hello {
+            client: "nlm-cli".into(),
+            protocol: nlm_ipc::PROTOCOL_VERSION,
+        })
+        .await?;
+    // Save + apply as one action for the control center (it runs us elevated and cannot read
+    // our console, hence --result).
+    if args.first().map(String::as_str) == Some("network") && args.get(1).map(String::as_str) == Some("apply-config") {
+        let result_file = args.windows(2).find(|w| w[0] == "--result").map(|w| w[1].clone());
+        let [password, snmp_auth, snmp_priv, webhook_token, ups_password, nas_username, nas_password] =
+            rest_passwords(&args);
+        let outcome: Result<Vec<String>, String> = async {
+            if let Some(p) = password {
+                if let Response::Error { message, .. } = client
+                    .call(Request::SetSmtpPassword(p))
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err(message);
+                }
+            }
+            for req in [
+                ups_password.map(Request::SetUpsPassword),
+                nas_username.map(Request::SetNasUsername),
+                nas_password.map(Request::SetNasPassword),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Response::Error { message, .. } = client.call(req).await.map_err(|e| e.to_string())? {
+                    return Err(message);
+                }
+            }
+            for (channel, secret) in forward_secrets(&args) {
+                if let Response::Error { message, .. } = client
+                    .call(Request::SetChannelSecret { channel, secret })
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err(message);
+                }
+            }
+            if let Some(t) = webhook_token {
+                if let Response::Error { message, .. } = client
+                    .call(Request::SetWebhookToken(t))
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err(message);
+                }
+            }
+            if snmp_auth.is_some() || snmp_priv.is_some() {
+                let req = Request::SetSnmpPasswords {
+                    auth: snmp_auth,
+                    privacy: snmp_priv,
+                };
+                if let Response::Error { message, .. } = client.call(req).await.map_err(|e| e.to_string())? {
+                    return Err(message);
+                }
+            }
+            // A refused configuration (invalid DHCP settings…) must not be applied.
+            if let Response::Error { message, .. } = client.call(req).await.map_err(|e| e.to_string())? {
+                return Err(message);
+            }
+            match client.call(Request::ApplyNetwork).await.map_err(|e| e.to_string())? {
+                Response::NetworkChanges(v) => Ok(v),
+                Response::Error { message, .. } => Err(message),
+                other => Err(format!("unexpected answer: {other:?}")),
+            }
+        }
+        .await;
+        let text = match &outcome {
+            Ok(v) if v.is_empty() => "ok\nno change needed".to_string(),
+            Ok(v) => format!("ok\n{}", v.join("\n")),
+            Err(e) => format!("error\n{e}"),
+        };
+        if let Some(f) = result_file {
+            write_result(&f, &text)?;
+        }
+        println!("{text}");
+        return outcome.map(|_| ()).map_err(|e| e.into());
+    }
+    let watch = matches!(req, Request::Subscribe);
+    if let Some(pid) = args
+        .windows(2)
+        .find(|w| w[0] == "--grant")
+        .and_then(|w| w[1].parse().ok())
+    {
+        match client.call(Request::GrantUpsCommands { pid }).await {
+            Err(nlm_ipc::IpcError::Remote { message, .. }) => eprintln!("grant: {message}"),
+            r => {
+                r?;
+            }
+        }
+    }
+    // A refusal is an answer (written to --result below), not a transport failure.
+    let resp = match client.call(req).await {
+        Err(nlm_ipc::IpcError::Remote { code, message }) => Response::Error { code, message },
+        r => r?,
+    };
+    // For the control center (it runs us elevated and cannot read our console).
+    if let Some(f) = args.windows(2).find(|w| w[0] == "--result").map(|w| w[1].clone()) {
+        let text = match &resp {
+            Response::Error { message, .. } => format!("error\n{message}"),
+            Response::Certificate(Some(c)) => format!("ok\n{}", c.fingerprint),
+            _ => "ok".to_string(),
+        };
+        write_result(&f, &text)?;
+    }
+    if !watch {
+        // Errors go to stderr with a non-zero exit code (scripts check it).
+        if let Response::Error { code, message } = &resp {
+            return Err(format!("{code:?}: {message}").into());
+        }
+        print(&resp);
+        return Ok(());
+    }
+    loop {
+        let e = client.next_event().await?;
+        println!("{}", serde_json::to_string(&e)?);
+    }
+}
+
+#[cfg(not(windows))]
+async fn run(_dev: bool, args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = build_request(&args);
+    Err("nlm-cli talks to the service over a Windows named pipe; not available on this platform".into())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // A test trap, as a NAS would send it (no service needed).
+    if args.first().map(String::as_str) == Some("snmp") && args.get(1).map(String::as_str) == Some("send-test-v3") {
+        if let Err(e) = snmp_send_test_v3(&args[2..]) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("snmp") && args.get(1).map(String::as_str) == Some("send-test") {
+        if let Err(e) = snmp_send_test(&args[2..]) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // The software bill of materials (local, no service needed).
+    if args.first().map(String::as_str) == Some("sbom") {
+        if args.get(1).map(String::as_str) == Some("--text") {
+            let s = nlm_core::sbom::sbom();
+            println!("NasLanManager {} ({})", env!("CARGO_PKG_VERSION"), s.target);
+            for c in &s.components {
+                println!(
+                    "{:<8} {:<32} {:<12} {:<30} {}",
+                    c.scope, c.name, c.version, c.license, c.source
+                );
+            }
+            for r in &s.resources {
+                println!(
+                    "{:<8} {:<32} {:<12} {:<30} {}",
+                    r.kind, r.name, r.version, r.license, r.source
+                );
+            }
+        } else {
+            println!("{}", nlm_core::sbom::cyclonedx(env!("CARGO_PKG_VERSION")));
+        }
+        return;
+    }
+    // Network report and M1 tools: local, no service needed.
+    if args.first().map(String::as_str) == Some("net") {
+        if let Err(e) = net::run(&args[1..]) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let dev = if args.first().map(String::as_str) == Some("--dev") {
+        args.remove(0);
+        true
+    } else {
+        false
+    };
+    if let Err(e) = run(dev, args).await {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// `snmp send-test <host> [port] [community] [text]`: an SNMPv2c trap with a QNAP-style
+/// warning OID and the text as a varbind.
+fn snmp_send_test(args: &[String]) -> Result<(), String> {
+    let host = args
+        .first()
+        .ok_or("usage: snmp send-test <host> [port] [community] [text]")?;
+    let port: u16 = args
+        .get(1)
+        .map(|p| p.parse().map_err(|_| "bad port"))
+        .transpose()?
+        .unwrap_or(162);
+    let community = args.get(2).map(String::as_str).unwrap_or("public");
+    let text = args
+        .get(3)
+        .cloned()
+        .unwrap_or_else(|| "[Warning] NasLanManager SNMP test trap".into());
+    let trap_oid = [1, 3, 6, 1, 4, 1, 24681, 1, 2, 0, 2];
+    let msg_oid = vec![1, 3, 6, 1, 4, 1, 24681, 1, 2, 1, 0, 1];
+    let b = nlm_core::snmp::build_v2c_trap(community, &trap_oid, &[(msg_oid, text)], false);
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    sock.send_to(&b, (host.as_str(), port)).map_err(|e| e.to_string())?;
+    println!("sent {} bytes to {host}:{port}", b.len());
+    Ok(())
+}
+
+/// `snmp send-test-v3 <host> <port> <user> <none|md5|sha> <authpw|-> <none|des|aes> <privpw|->
+/// [text] [--twice]`. The engine time counts up from 2023 so consecutive runs stay in order.
+fn snmp_send_test_v3(args: &[String]) -> Result<(), String> {
+    use nlm_core::usm::{AuthProtocol, Credentials, PrivProtocol};
+    const USAGE: &str =
+        "usage: snmp send-test-v3 <host> <port> <user> <none|md5|sha> <authpw|-> <none|des|aes> <privpw|-> [text] [--twice]";
+    let twice = args.iter().any(|a| a == "--twice");
+    let args: Vec<&String> = args.iter().filter(|a| *a != "--twice").collect();
+    let [host, port, user, auth, apw, privacy, ppw, rest @ ..] = &args[..] else {
+        return Err(USAGE.into());
+    };
+    let port: u16 = port.parse().map_err(|_| "bad port")?;
+    let auth = AuthProtocol::parse(auth).ok_or(USAGE)?;
+    let privacy = PrivProtocol::parse(privacy).ok_or(USAGE)?;
+    let pw = |p: &str| if p == "-" { String::new() } else { p.to_string() };
+    let (apw, ppw) = (pw(apw), pw(ppw));
+    let text = rest
+        .first()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "[Warning] NasLanManager SNMPv3 test trap".into());
+    let trap_oid = [1, 3, 6, 1, 4, 1, 24681, 1, 2, 0, 2];
+    let msg_oid = vec![1, 3, 6, 1, 4, 1, 24681, 1, 2, 1, 0, 1];
+    let pdu = nlm_core::snmp::trap_pdu(&trap_oid, &[(msg_oid, text)], false);
+    let c = Credentials {
+        user,
+        auth,
+        auth_password: &apw,
+        privacy,
+        priv_password: &ppw,
+    };
+    let now = now_unix();
+    let time = now.saturating_sub(1_672_531_200).min(i32::MAX as u64 - 1) as u32;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let salt = ((now << 32) | nanos as u64).to_be_bytes();
+    let engine = b"\x80\x00\x1f\x88\x04nlm-cli";
+    let b = nlm_core::usm::build_trap(&c, engine, 1, time, salt, &pdu);
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    for _ in 0..if twice { 2 } else { 1 } {
+        sock.send_to(&b, (host.as_str(), port)).map_err(|e| e.to_string())?;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    println!(
+        "sent {} bytes to {host}:{port}{}",
+        b.len(),
+        if twice { " (twice)" } else { "" }
+    );
+    Ok(())
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn forward_secrets_from_the_file() {
+        let v = super::forward_secrets_in(r#"{"forward_secrets":{"tg":"123:abc","old":null,"bad":5}}"#);
+        assert_eq!(v.len(), 2);
+        assert!(v.contains(&("tg".into(), Some("123:abc".into()))) && v.contains(&("old".into(), None)));
+        assert!(super::forward_secrets_in("{}").is_empty());
+    }
+
+    #[test]
+    fn config_files_are_checked() {
+        let good = serde_json::to_string(&nlm_core::config::AppConfig::default()).unwrap();
+        assert!(super::parse_config(&good).is_ok());
+        // With a BOM (PowerShell 5 Set-Content) too.
+        assert!(super::parse_config(&format!("\u{feff}{good}")).is_ok());
+        let wrapped = format!("{{\"kind\":\"config\",\"data\":{good}}}");
+        assert!(super::parse_config(&wrapped)
+            .unwrap_err()
+            .contains("not a configuration"));
+        // The password rides along but is not part of the configuration.
+        let mut v: serde_json::Value = serde_json::from_str(&good).unwrap();
+        assert_eq!(super::password_field(&v.to_string(), "smtp_password"), None);
+        v["smtp_password"] = "pw".into();
+        assert!(super::parse_config(&v.to_string()).is_ok());
+        assert_eq!(
+            super::password_field(&v.to_string(), "smtp_password"),
+            Some(Some("pw".into()))
+        );
+        v["smtp_password"] = serde_json::Value::Null;
+        assert_eq!(super::password_field(&v.to_string(), "smtp_password"), Some(None));
+    }
+}

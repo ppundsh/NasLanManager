@@ -1,0 +1,12 @@
+[package]
+name = "nlm-netcfg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows network configuration: adapters, ICS, NetNat, port owners (M1: read-only)."
+
+[dependencies]
+nlm-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
