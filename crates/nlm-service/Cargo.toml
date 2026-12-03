@@ -1,0 +1,51 @@
+[package]
+name = "nlm-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NasLanManager Windows service: notification center, receivers, DHCP/WinNAT, NAS and UPS monitoring."
+
+[lib]
+name = "nlm_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nlm-service"
+path = "src/main.rs"
+
+[dependencies]
+nlm-core.workspace = true
+nlm-store.workspace = true
+nlm-ipc.workspace = true
+nlm-dhcp.workspace = true
+nlm-smtp.workspace = true
+nlm-netcfg.workspace = true
+nlm-nut = { path = "../nlm-nut" }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+log.workspace = true
+# TLS for the e-mail receiver (STARTTLS / implicit). ring, not aws-lc: no cmake / nasm needed.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17"
+# RSA key for the receivers' certificate: old NAS firmware (QTS 4.3) speaks only DHE_RSA / RSA
+# key exchange, which needs an RSA certificate. Used for key generation only (ring signs).
+rsa = { version = "0.9", features = ["getrandom"] }
+# Legacy TLS (no ECDHE: AES256-SHA and similar) through the system stack: SChannel on Windows.
+native-tls = "0.2"
+tokio-native-tls = "0.3"
+# Forwarding: trusted roots for outgoing TLS (Telegram, Discord, mail servers…), local time
+# for rule time windows.
+webpki-roots = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+# A legacy-only TLS client for the compatibility test (system OpenSSL on Linux).
+openssl = "0.10"
+dhcproto.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+windows-service.workspace = true

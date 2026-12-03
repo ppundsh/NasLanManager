@@ -1,0 +1,15 @@
+[package]
+name = "nlm-dhcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DHCPv4 address pool and message handling for the direct NAS link."
+
+[dependencies]
+nlm-core.workspace = true
+dhcproto.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+# hickory-proto (via dhcproto) enables once_cell/critical-section but does not provide an
+# implementation; on MSVC the link fails without one. "std" supplies it.
+critical-section = { version = "1", features = ["std"] }
