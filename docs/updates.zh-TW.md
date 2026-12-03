@@ -45,8 +45,18 @@
 
 ## 每次發行
 
-1. 修改 `Cargo.toml` 的 `[workspace.package] version`，提交。
-2. 用 YubiKey 簽標籤並推送：`git tag -s v0.2.0 -m v0.2.0`、`git push origin v0.2.0`。
+1. 先提交所有修改（工作目錄要乾淨），然後一個指令完成升版、簽章與推送：
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\bump-version.ps1 -Push            # 0.1.0 → 0.1.1
+   powershell -ExecutionPolicy Bypass -File scripts\bump-version.ps1 minor -Push      # 0.1.1 → 0.2.0
+   powershell -ExecutionPolicy Bypass -File scripts\bump-version.ps1 -NoBump -Push    # 發行 Cargo.toml 現在的版本
+   ```
+
+   腳本改 `Cargo.toml` 的 `[workspace.package] version` 與 `Cargo.lock`，以 YubiKey 簽一個
+   `chore(release): vX.Y.Z` commit 與 `vX.Y.Z` 標籤（需要 PIN／觸碰），推送分支與標籤。
+   （與 cbxshell-rs 的 `bump-version.ps1` 相同。）
+2. 推送標籤即觸發 GitHub Actions；到 GitHub 的 Actions 頁按 **Approve**（Environment `release`）。
 3. GitHub Actions（`.github/workflows/release.yml`，需你按 Approve）會：
    確認標籤由核准者簽署 → 版本一致 → 測試 → `scripts\build-installer.ps1` →
    `scripts\release-manifest.ps1`（簽章、產生 `latest.json`）→ 建立**草稿** Release。
