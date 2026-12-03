@@ -42,15 +42,20 @@ pub struct Sbom {
     pub excluded: Vec<String>,
 }
 
-/// The embedded SBOM.
+/// The embedded SBOM. This project's own crates carry the version being built (all share
+/// the workspace version), so a version bump does not need the SBOM regenerated.
 pub fn sbom() -> Sbom {
-    serde_json::from_str(JSON).unwrap_or(Sbom {
+    let mut s = serde_json::from_str(JSON).unwrap_or(Sbom {
         target: String::new(),
         products: Vec::new(),
         components: Vec::new(),
         resources: Vec::new(),
         excluded: Vec::new(),
-    })
+    });
+    for c in s.components.iter_mut().filter(|c| c.source == "workspace") {
+        c.version = env!("CARGO_PKG_VERSION").to_string();
+    }
+    s
 }
 
 fn esc(s: &str) -> String {
@@ -123,6 +128,15 @@ mod tests {
         }
         let s = sbom();
         assert!(s.components.len() > 100);
+        // The workspace's own crates follow the version being built.
+        assert!(s
+            .components
+            .iter()
+            .filter(|c| c.source == "workspace")
+            .all(|c| c.version == env!("CARGO_PKG_VERSION")));
+        assert!(packages
+            .iter()
+            .any(|(n, v)| n == "nlm-core" && v == env!("CARGO_PKG_VERSION")));
         for (n, v) in &packages {
             let listed = s.components.iter().any(|c| &c.name == n && &c.version == v)
                 || s.excluded.contains(&format!("{n} {v}"));
