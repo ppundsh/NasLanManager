@@ -1266,23 +1266,26 @@ mod tests {
     #[tokio::test]
     async fn ups_command_grants() {
         let (_dir, app) = app().await;
+        // A process that exists (on Windows its start time is checked): this test itself.
+        let pid = std::process::id();
+        let started = process_started(pid).expect("own process");
         // Only an administrator may grant.
         assert!(matches!(
-            app.handle(Request::GrantUpsCommands { pid: 42 }, false).await,
+            app.handle(Request::GrantUpsCommands { pid }, false).await,
             Response::Error {
                 code: ErrorCode::Forbidden,
                 ..
             }
         ));
-        assert!(!app.granted(42, 0));
+        assert!(!app.granted(pid, started));
         assert!(matches!(
-            app.handle(Request::GrantUpsCommands { pid: 42 }, true).await,
+            app.handle(Request::GrantUpsCommands { pid }, true).await,
             Response::Ok
         ));
-        assert!(app.granted(42, 0));
+        assert!(app.granted(pid, started));
         // Another process, or the same id started at another time, is not granted.
-        assert!(!app.granted(43, 0));
-        assert!(!app.granted(42, 7));
+        assert!(!app.granted(pid.wrapping_add(4), started));
+        assert!(!app.granted(pid, started + 7));
         // Only instant commands are covered.
         assert!(Request::UpsRun("beeper.mute".into()).grantable());
         assert!(Request::UpsRun("test.battery.start.quick".into()).grantable());
@@ -1302,8 +1305,8 @@ mod tests {
         assert!(!Request::SetConfig(Default::default()).grantable());
         assert!(!Request::GrantUpsCommands { pid: 1 }.grantable());
         // Unused for 15 minutes: gone.
-        app.grants.lock().unwrap().get_mut(&42).unwrap().1 = now() - 1;
-        assert!(!app.granted(42, 0));
+        app.grants.lock().unwrap().get_mut(&pid).unwrap().1 = now() - 1;
+        assert!(!app.granted(pid, started));
     }
 
     #[tokio::test]
@@ -1367,7 +1370,8 @@ mod tests {
         let again = App::open(&dir, &key).await.unwrap();
         assert_eq!(again.config().await.retention.archive_read_after_days, Some(1));
         drop(again);
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Windows keeps a file open until the aborted tasks finish: a leftover temp dir is fine.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1391,7 +1395,8 @@ mod tests {
         let again = App::open(&dir, &key).await.unwrap();
         assert_eq!(again.config().await.retention, r);
         drop(again);
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Windows keeps a file open until the aborted tasks finish: a leftover temp dir is fine.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The pipe server spawns one task per client, so request handling must be `Send`.
@@ -1404,7 +1409,8 @@ mod tests {
             .unwrap();
         assert!(matches!(r, Response::Counts(_)));
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Windows keeps a file open until the aborted tasks finish: a leftover temp dir is fine.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1427,6 +1433,7 @@ mod tests {
             }
         ));
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Windows keeps a file open until the aborted tasks finish: a leftover temp dir is fine.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

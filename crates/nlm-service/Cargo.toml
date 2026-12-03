@@ -42,9 +42,12 @@ webpki-roots = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
-# A legacy-only TLS client for the compatibility test (system OpenSSL on Linux).
-openssl = "0.10"
 dhcproto.workspace = true
+
+# A legacy-only TLS client for the compatibility test: system OpenSSL, so Linux only
+# (Windows has no OpenSSL to link; the legacy path there is SChannel).
+[target.'cfg(not(windows))'.dev-dependencies]
+openssl = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

@@ -729,6 +729,7 @@ mod tests {
         assert_eq!(h.status().received, 4);
         t4.abort();
         drop(app);
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Windows keeps a file open until the aborted tasks finish: a leftover temp dir is fine.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

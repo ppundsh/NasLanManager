@@ -63,6 +63,7 @@ mod tests {
         let a = super::load_or_create(&p).unwrap();
         let b = super::load_or_create(&p).unwrap();
         assert_eq!(a.as_bytes(), b.as_bytes());
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Windows keeps a file open until the aborted tasks finish: a leftover temp dir is fine.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
