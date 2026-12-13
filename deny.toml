@@ -1,0 +1,64 @@
+# cargo-deny: what the dependencies may be (licenses, sources, duplicates) and whether any
+# of them has a known vulnerability. Run: `cargo deny check` (scripts\run-checks.ps1 and the
+# release workflow run it too). See docs/security-review.zh-TW.md.
+
+[graph]
+# The product is Windows-only: judge the dependencies that actually ship. (Linux-only
+# dev-dependencies such as the OpenSSL test client are left out.)
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+# RustSec advisory database; unmaintained / unsound crates are reported too.
+version = 2
+yanked = "deny"
+ignore = [
+    # rsa: Marvin attack (timing of PKCS#1 v1.5 decryption). nlm-service uses the crate only
+    # to generate the receivers' self-signed key (tls.rs rsa_key); it never decrypts or signs
+    # with it. TLS handshakes run in rustls / SChannel. Re-check when rsa 0.10 is adopted.
+    # (Same entry as .cargo/audit.toml.)
+    { id = "RUSTSEC-2023-0071", reason = "rsa is used only to generate a key, never to decrypt or sign" },
+]
+
+[licenses]
+version = 2
+# Everything here is compatible with GPL-3.0-or-later (this project's license).
+allow = [
+    "GPL-3.0-or-later", # this project's own crates
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    # webpki-roots: the Mozilla root certificates (data, not code).
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Two versions of one crate are allowed (several come from the ecosystem: getrandom, rand,
+# windows-*), but listed so they can be cleaned up.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    # Native TLS stacks that need a C toolchain or system libraries: rustls (ring) and
+    # SChannel (native-tls on Windows) are the only TLS here.
+    { name = "openssl-sys", reason = "use rustls or SChannel" },
+    { name = "aws-lc-sys", reason = "needs cmake / nasm; rustls uses ring" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

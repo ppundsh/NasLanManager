@@ -9,6 +9,13 @@ $steps = @(
     @{ Name = 'cargo clippy';      Cmd = 'cargo clippy --workspace --all-targets -- -D warnings' },
     @{ Name = 'cargo test';        Cmd = 'cargo test --workspace' }
 )
+# Dependencies: licenses, sources, known vulnerabilities (deny.toml).
+# Install once: cargo install cargo-deny --locked
+if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
+    $steps += @{ Name = 'cargo deny check'; Cmd = 'cargo deny check' }
+} else {
+    Write-Host '==> cargo deny: not installed (cargo install cargo-deny --locked); skipped' -ForegroundColor Yellow
+}
 $failed = @()
 foreach ($s in $steps) {
     Write-Host "==> $($s.Name)"

@@ -19,6 +19,8 @@ members = [
 version = "0.1.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
+# Not published to crates.io (an application; path dependencies without versions).
+publish = false
 
 [workspace.dependencies]
 nlm-core = { path = "crates/nlm-core" }
@@ -45,6 +47,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    "Win32_System_Time",
 ] }
 windows-service = "0.8"
 windows = { version = "0.62", features = [

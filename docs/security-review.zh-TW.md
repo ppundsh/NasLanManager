@@ -109,12 +109,20 @@ UI 與本報告都會標明每項防護屬於「阻擋」還是「只能偵測�
 
 ## 4. 相依套件與同類 CVE
 
-### 4.1 RustSec（cargo audit）
+### 4.1 RustSec（cargo audit／cargo deny）
+
+`cargo deny check`（設定 `deny.toml`，2026-12-13 導入）一併檢查授權（只允許與 GPL-3.0-or-later 相容的授權）、
+來源（只限 crates.io）、禁用套件（openssl-sys、aws-lc-sys）與 RustSec 公告；發行流程與每週排程
+（`.github/workflows/deny.yml`）都會執行。導入時處理：`serde_json` 1.0.154 → 1.0.157
+（RUSTSEC-2026-0649／0650／0659）、`url` 2.5.8 → 2.5.9（RUSTSEC-2026-0592）、`serde` 與
+`pin-project-lite` 已撤回（yanked）的版本更新、移除 `chrono`（RUSTSEC-2026-0543）。
 
 | 公告 | 套件 | 結論 |
 |---|---|---|
-| RUSTSEC-2023-0071（Marvin 計時旁路） | rsa 0.9.10 | **不受影響**：只用來產生自簽憑證金鑰，從不使用它的 PKCS#1 v1.5 解密；TLS 由 rustls／SChannel 處理。已在 `.cargo/audit.toml` 註明理由 |
-| RUSTSEC-2026-0543（不再維護） | chrono 0.4.45 | 低風險：只用於本地時間；列入追蹤，日後改用標準函式庫或 `jiff` |
+| RUSTSEC-2023-0071（Marvin 計時旁路） | rsa 0.9.10 | **不受影響**：只用來產生自簽憑證金鑰，從不使用它的 PKCS#1 v1.5 解密；TLS 由 rustls／SChannel 處理。已在 `.cargo/audit.toml` 與 `deny.toml` 註明理由 |
+| RUSTSEC-2026-0543（不再維護） | chrono 0.4.45 | **已移除**（2026-12-13）：本地時間改用 Windows `GetTimeZoneInformation`（`forward::utc_offset`／`local_time`） |
+| RUSTSEC-2026-0592（`Url::origin()` 堆疊溢位） | url 2.5.8 | **已更新**至 2.5.9；本專案不解析 `blob:` 網址 |
+| RUSTSEC-2026-0649／0650／0659 | serde_json 1.0.154 | **已更新**至 1.0.157；IPC 與設定檔另有大小上限 |
 | RUSTSEC-2024-0336／CVE-2024-32650（`complete_io` 無窮迴圈） | rustls | **不受影響**：使用 0.23.46（0.23.5 起已修正），且只透過 tokio-rustls 使用，未呼叫 `complete_io` |
 
 ### 4.2 同類功能的歷史 CVE
@@ -201,6 +209,7 @@ ARP 綁定建立的鄰居項目沒有名稱，所以服務把清單記在 `guard
 
 ```sh
 cargo test --workspace                     # 包含所有回歸與對抗性測試
+cargo deny check                           # 授權、來源、禁用套件、RustSec（deny.toml）
 cargo audit                                # RustSec（例外見 .cargo/audit.toml）
 python3 scripts/sbom.py                    # 相依變動後重新產生 SBOM（測試會提醒）
 cd fuzz && ./run.sh 240                    # 12 個模糊測試目標，各 240 秒（需要 cargo-fuzz）
