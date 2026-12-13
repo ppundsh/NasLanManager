@@ -54,6 +54,15 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      # Licenses, sources, banned crates and known vulnerabilities (deny.toml).
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Check dependencies (cargo deny)
+        run: cargo deny check
+
       - name: Run workspace unit tests
         run: cargo test --workspace -- --test-threads=1
 

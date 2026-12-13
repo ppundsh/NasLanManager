@@ -2,6 +2,7 @@
 name = "nlm-manager"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 license.workspace = true
 description = "NasLanManager tray app: Win11 notifications and (later) the control center."
 

@@ -25,12 +25,37 @@ const IDLE: Duration = Duration::from_secs(30);
 
 /// Local weekday and minute (rule time windows).
 pub fn local_now() -> LocalTime {
-    use chrono::{Datelike, Timelike};
-    let t = chrono::Local::now();
+    local_time(crate::now(), utc_offset())
+}
+
+/// The weekday (Monday = 0) and minute of the day at unix time `t`, `offset` seconds east
+/// of UTC.
+pub fn local_time(t: i64, offset: i64) -> LocalTime {
+    let local = t + offset;
+    let days = local.div_euclid(86_400);
     LocalTime {
-        weekday: t.weekday().num_days_from_monday() as u8,
-        minute: (t.hour() * 60 + t.minute()) as u16,
+        // 1970-01-01 was a Thursday.
+        weekday: (days + 3).rem_euclid(7) as u8,
+        minute: (local.rem_euclid(86_400) / 60) as u16,
     }
+}
+
+/// Seconds east of UTC for the local time zone now (daylight saving included).
+#[cfg(windows)]
+pub fn utc_offset() -> i64 {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    // SAFETY: a zeroed plain-data struct and a valid out pointer.
+    let mut tz: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    let id = unsafe { GetTimeZoneInformation(&mut tz) };
+    // TIME_ZONE_ID_DAYLIGHT = 2.
+    let bias = tz.Bias + if id == 2 { tz.DaylightBias } else { tz.StandardBias };
+    -(bias as i64) * 60
+}
+
+/// Development builds off Windows: UTC.
+#[cfg(not(windows))]
+pub fn utc_offset() -> i64 {
+    0
 }
 
 #[derive(Clone, Default)]
@@ -347,6 +372,21 @@ mod tests {
     use super::*;
     use nlm_core::notification::{NewNotification, Source};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn local_weekday_and_minute() {
+        // 2026-12-13 (a Sunday) 09:38 UTC = 17:38 in Taipei (UTC+8).
+        let t = 1_797_154_680;
+        let utc = local_time(t, 0);
+        assert_eq!((utc.weekday, utc.minute), (6, 9 * 60 + 38));
+        let taipei = local_time(t, 8 * 3600);
+        assert_eq!((taipei.weekday, taipei.minute), (6, 17 * 60 + 38));
+        // West of UTC across midnight: still Saturday there.
+        let ny = local_time(1_797_120_000, -5 * 3600);
+        assert_eq!(ny.weekday, 5);
+        // The epoch was a Thursday.
+        assert_eq!(local_time(0, 0).weekday, 3);
+    }
 
     /// A local HTTP endpoint that records request bodies and answers `status`.
     async fn endpoint(status: u16) -> (String, Arc<Mutex<Vec<String>>>) {

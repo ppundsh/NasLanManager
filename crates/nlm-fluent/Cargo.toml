@@ -2,6 +2,7 @@
 name = "nlm-fluent"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 license.workspace = true
 description = "Win11 Fluent-style UI toolkit following cbxshell-rs doc/ui-design: software canvas, theme, animation and a Win32/GDI host."
 

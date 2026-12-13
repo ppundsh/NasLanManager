@@ -2,6 +2,7 @@
 name = "nlm-nut"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 license = "GPL-3.0-or-later AND MIT"
 description = "NUT (Network UPS Tools) client, shutdown policy and history sampling. Protocol code ported from WinNUT-Client-RS (MIT)."
 

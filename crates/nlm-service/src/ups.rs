@@ -420,7 +420,7 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> UpsHandle {
                             started == 0 || t - started >= TEST_WINDOW
                         }
                     {
-                        let offset = chrono::Local::now().offset().local_minus_utc() as i64;
+                        let offset = crate::forward::utc_offset();
                         let last = app
                             .secret(STATE_SELF_TEST_RUN)
                             .and_then(|b| String::from_utf8_lossy(&b).trim().parse::<i64>().ok());

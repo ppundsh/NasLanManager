@@ -2,6 +2,7 @@
 name = "nlm-service"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 license.workspace = true
 description = "NasLanManager Windows service: notification center, receivers, DHCP/WinNAT, NAS and UPS monitoring."
 
@@ -36,10 +37,8 @@ rsa = { version = "0.9", features = ["getrandom"] }
 # Legacy TLS (no ECDHE: AES256-SHA and similar) through the system stack: SChannel on Windows.
 native-tls = "0.2"
 tokio-native-tls = "0.3"
-# Forwarding: trusted roots for outgoing TLS (Telegram, Discord, mail servers…), local time
-# for rule time windows.
+# Forwarding: trusted roots for outgoing TLS (Telegram, Discord, mail servers…).
 webpki-roots = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
 dhcproto.workspace = true
