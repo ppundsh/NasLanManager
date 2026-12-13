@@ -163,10 +163,53 @@ pub fn installer_file_name(version: &str) -> String {
     )
 }
 
+/// Whether `path` names a downloaded installer directly inside `updates_dir`
+/// (`%ProgramData%\NasLanManager\updates`), judged from the text alone: that folder is
+/// readable only by administrators and the service, so the control center (an ordinary
+/// user) cannot look at the file; the elevated installer can. No `.`/`..`, no stream
+/// (`:`), no `\\?\` forms, and the installer's own name.
+pub fn is_update_installer(path: &str, updates_dir: &str) -> bool {
+    let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let (p, d) = (norm(path), norm(updates_dir));
+    if d.is_empty() || p.split('\\').any(|c| c.is_empty() || c == "." || c == "..") {
+        return false;
+    }
+    let Some((parent, name)) = p.rsplit_once('\\') else {
+        return false;
+    };
+    parent == d && name.starts_with("naslanmanager-setup-") && name.ends_with(".exe") && !name.contains(':')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ed25519_compact::{KeyPair, Seed};
+
+    #[test]
+    fn update_installer_paths() {
+        let d = r"C:\ProgramData\NasLanManager\updates";
+        assert!(is_update_installer(
+            r"C:\ProgramData\NasLanManager\updates\NasLanManager-Setup-0.1.3-x64.exe",
+            d
+        ));
+        assert!(is_update_installer(
+            r"c:/programdata/naslanmanager/updates/NasLanManager-Setup-0.1.3-x64.exe",
+            d
+        ));
+        for bad in [
+            r"C:\ProgramData\NasLanManager\updates\other.exe",
+            r"C:\ProgramData\NasLanManager\updates\NasLanManager-Setup-0.1.3-x64.msi",
+            r"C:\ProgramData\NasLanManager\updates\sub\NasLanManager-Setup-0.1.3-x64.exe",
+            r"C:\ProgramData\NasLanManager\updates\..\NasLanManager-Setup-0.1.3-x64.exe",
+            r"C:\Users\x\Downloads\NasLanManager-Setup-0.1.3-x64.exe",
+            r"C:\ProgramData\NasLanManager\updates\NasLanManager-Setup-0.1.3-x64.exe:evil.exe",
+            r"\\?\C:\ProgramData\NasLanManager\updates\NasLanManager-Setup-0.1.3-x64.exe",
+            r"NasLanManager-Setup-0.1.3-x64.exe",
+        ] {
+            assert!(!is_update_installer(bad, d), "{bad}");
+        }
+        assert!(!is_update_installer(r"C:\x\NasLanManager-Setup-1.exe", ""));
+    }
 
     fn b64(b: &[u8]) -> String {
         const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
