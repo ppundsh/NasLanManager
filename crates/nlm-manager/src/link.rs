@@ -765,20 +765,16 @@ fn start_installer(path: &str, lang: Lang) -> Result<String, String> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let p = std::path::Path::new(path);
-    if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("exe") {
-        return Err(format!("{path}: not an installer"));
-    }
-    // Only from the service's download folder (administrators and the service only), never
-    // a path somebody else named (docs/security-review.zh-TW.md F2).
-    let allowed = known_program_data()
-        .map(|d| d.join("NasLanManager").join("updates"))
-        .and_then(|d| d.canonicalize().ok());
-    let inside = match (allowed, p.canonicalize()) {
-        (Some(dir), Ok(file)) => file.parent() == Some(dir.as_path()),
-        _ => false,
-    };
-    if !inside && !dev() {
+    // Only the service's download in its own folder, never a path somebody else named
+    // (docs/security-review.zh-TW.md F2). Judged from the path text: that folder is readable
+    // only by administrators and the service, so this (unelevated) process cannot open the
+    // file — the elevated installer can.
+    let dir = known_program_data().map(|d| d.join("NasLanManager").join("updates"));
+    let inside = dir
+        .as_deref()
+        .and_then(|d| d.to_str())
+        .is_some_and(|d| nlm_core::update::is_update_installer(path, d));
+    if !inside && !(dev() && path.to_ascii_lowercase().ends_with(".exe")) {
         return Err(format!("{path}: not in the update folder"));
     }
     let verb = HSTRING::from("runas");
