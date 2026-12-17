@@ -381,7 +381,8 @@ const DIALOG_RISE: i32 = 18;
 /// A settings sub-page slide in progress (Tor ui-design §5.2): the page we left stays drawn
 /// while the new one travels; `dir` is +1 going into an area (new from the right), -1 back.
 struct SubSlide {
-    from: SetSub,
+    /// The page we left: rail index and settings area.
+    from: (usize, SetSub),
     dir: i32,
     /// 0 → 1 on a critically damped spring.
     spring: TimedSpring,
@@ -796,7 +797,11 @@ impl ControlCenter {
             let mut spring = TimedSpring::critical(0.0);
             spring.set_target(1.0, now);
             let dir = if sub == SetSub::Home { -1 } else { 1 };
-            self.slide = Some(SubSlide { from, dir, spring });
+            self.slide = Some(SubSlide {
+                from: (self.rail.selected, from),
+                dir,
+                spring,
+            });
         } else {
             self.slide = None;
             self.page_in = EaseInOut::start(now, PAGE_IN_MS);
@@ -1142,13 +1147,11 @@ impl ControlCenter {
                     self.guard.page_up(h);
                     match self.guard.goto.take() {
                         Some(GuardTarget::Sub(sub)) => {
-                            self.remember();
-                            self.open_settings(sub, cx.now);
+                            self.follow(self.rail.selected, sub, cx.now);
                         }
                         Some(GuardTarget::Network) => {
                             if let Some(i) = PAGES.iter().position(|p| *p == Page::Network) {
-                                self.remember();
-                                self.go(i, cx.now);
+                                self.follow(i, self.set_sub, cx.now);
                             }
                         }
                         None => {}
@@ -1158,8 +1161,7 @@ impl ControlCenter {
                 Hit::Home(h) => {
                     self.home.page_up(h);
                     if let Some(sub) = self.home.goto.take() {
-                        self.remember();
-                        self.open_settings(sub, cx.now);
+                        self.follow(self.rail.selected, sub, cx.now);
                     }
                 }
                 Hit::Crumb(i) => self.crumb(i, cx.now),
@@ -1173,8 +1175,7 @@ impl ControlCenter {
                     self.over.page_up(h);
                     if let Some(p) = self.over.goto.take() {
                         if let Some(i) = PAGES.iter().position(|x| *x == p) {
-                            self.remember();
-                            self.go(i, cx.now);
+                            self.follow(i, self.set_sub, cx.now);
                         }
                     }
                 }
@@ -1214,14 +1215,37 @@ impl ControlCenter {
             self.open_settings(SetSub::Home, now);
             return;
         };
+        self.navigate(i, sub, -1, now);
+        if let Some(fp) = self.fp() {
+            on_fp!(self, fp, p, _w, _u, p.form_mut().scroll = scroll);
+        }
+    }
+
+    /// Follows a link in a page's content one level deeper (Tor ui-design §5.2): the content
+    /// slides in from the right, also when the link leads to another rail page, and the
+    /// breadcrumb stays in place (it is not faded out and in again).
+    fn follow(&mut self, i: usize, sub: SetSub, now: Instant) {
+        self.remember();
+        self.navigate(i, sub, 1, now);
+    }
+
+    /// Goes to rail page `i` (area `sub` when it is Settings), sliding by `dir` (+1 deeper,
+    /// -1 back) when the page we are on has finished appearing.
+    fn navigate(&mut self, i: usize, sub: SetSub, dir: i32, now: Instant) {
+        let sub = if PAGES[i] == Page::Settings { sub } else { self.set_sub };
+        let from = (self.rail.selected, self.set_sub);
+        let slides = self.page_in.done(now) && from != (i, sub);
         if i != self.rail.selected {
             self.go(i, now);
         }
         if PAGES[i] == Page::Settings {
             self.open_settings(sub, now);
         }
-        if let Some(fp) = self.fp() {
-            on_fp!(self, fp, p, _w, _u, p.form_mut().scroll = scroll);
+        if slides {
+            self.page_in = EaseInOut::settled();
+            let mut spring = TimedSpring::critical(0.0);
+            spring.set_target(1.0, now);
+            self.slide = Some(SubSlide { from, dir, spring });
         }
     }
 
@@ -1376,10 +1400,10 @@ impl ControlCenter {
             // the one we left (drawn as it was) off to the other (Tor ui-design §5.2).
             let (from, dir, p) = sl;
             let dist = (panel.w + scale(40, dpi)) as f32;
-            let now_sub = self.set_sub;
-            self.set_sub = from;
+            let now_at = (self.rail.selected, self.set_sub);
+            (self.rail.selected, self.set_sub) = from;
             let mut old = self.paint_content(cx, panel, t, dialog_fade);
-            self.set_sub = now_sub;
+            (self.rail.selected, self.set_sub) = now_at;
             old.translate((-(dir as f32) * p * dist).round() as i32, 0);
             page.translate(((dir as f32) * (1.0 - p) * dist).round() as i32, 0);
             let clip = panel.inflate(-1);
@@ -1525,7 +1549,8 @@ impl ControlCenter {
                 _ => None,
             };
             let (hover, pressed) = (ih(self.hover), ih(self.pressed));
-            self.inbox.paint(&mut page, panel, dpi, t, cx.measure, hover, pressed);
+            self.inbox
+                .paint(&mut page, panel, dpi, t, cx.measure, hover, pressed, now);
             self.inbox.paint_tip(&mut page, panel, dpi, t, cx.measure, hover);
             self.inbox.paint_menu(&mut page, t, dpi, now);
         }
@@ -1936,6 +1961,57 @@ mod tests {
         cc.go(1, t3);
         let sw = title_xs(&cc.paint(&cx_at(&m, t3), &theme, false));
         assert_eq!(sw.len(), 1);
+    }
+
+    /// A link in a page's content (網路防護 → 前往設定) leads one level deeper: the content
+    /// slides in from the right whether the target is another settings area or another rail
+    /// page, and the breadcrumb is never faded out and redrawn; back slides the other way.
+    #[test]
+    fn links_slide_and_keep_the_breadcrumb() {
+        let t0 = Instant::now();
+        let ms = |t: Instant, n: u64| t + Duration::from_millis(n);
+        let m = ApproxMeasure { dpi: 96 };
+        let theme = Theme::new(true, Accent::default());
+        let crumb_alpha = |f: &Frame| -> Vec<f32> {
+            f.ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Text(t) if t.font == Font::Hero => Some(t.alpha),
+                    _ => None,
+                })
+                .collect()
+        };
+        let net = PAGES.iter().position(|p| *p == Page::Network).unwrap();
+        let settings = PAGES.iter().position(|p| *p == Page::Settings).unwrap();
+        for (i, sub) in [(settings, SetSub::Smtp), (net, SetSub::Guard)] {
+            let mut cc = ControlCenter::new(Lang::Zh, ServiceView::default(), 0);
+            cc.show_settings(t0);
+            cc.open_settings(SetSub::Guard, t0);
+            let t1 = ms(t0, 3000);
+            let rest = cc.paint(&cx_at(&m, t1), &theme, false);
+            let guard = content_xs(&rest);
+            let left = *guard.iter().min().unwrap();
+            cc.follow(i, sub, t1);
+            let f = cc.paint(&cx_at(&m, ms(t1, 1)), &theme, false);
+            assert!(crumb_alpha(&f).iter().all(|a| *a >= 1.0), "{:?}", crumb_alpha(&f));
+            assert!(title_xs(&f).len() >= 2, "… 網路防護 › …: {:?}", title_xs(&f));
+            let start = content_xs(&f);
+            assert!(start.contains(&left), "the old page is still drawn: {start:?}");
+            assert!(
+                start.iter().any(|x| *x > left + 500),
+                "the new one comes from the right"
+            );
+            let t2 = ms(t1, 3000);
+            assert!(!cc.animating(t2));
+            cc.paint(&cx_at(&m, t2), &theme, false);
+            // Back: the reverse, the breadcrumb stays opaque too.
+            cc.back(t2);
+            let f = cc.paint(&cx_at(&m, ms(t2, 1)), &theme, false);
+            assert!(crumb_alpha(&f).iter().all(|a| *a >= 1.0));
+            assert!(cc.slide.as_ref().is_some_and(|s| s.dir == -1));
+            assert_eq!(cc.page(), Page::Settings);
+            assert_eq!(cc.set_sub, SetSub::Guard);
+        }
     }
 
     /// The back arrow is "previous page": back along the links that were followed.
