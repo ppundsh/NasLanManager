@@ -27,8 +27,8 @@ use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
@@ -275,14 +275,19 @@ fn protect_dir(dir: &Path) -> Result<(), String> {
         let mut present = false.into();
         let mut defaulted = false.into();
         let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut owner = PSID::default();
+        let mut owner_defaulted = false.into();
         let r = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted)
+            .and_then(|_| GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_defaulted))
             .map_err(|e| format!("DACL: {e}"))
             .and_then(|_| {
+                // The owner too: a folder a user created (--dir) would otherwise stay theirs,
+                // and an owner can always rewrite the ACL.
                 SetNamedSecurityInfoW(
                     &HSTRING::from(dir.as_os_str()),
                     SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    None,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    Some(owner),
                     None,
                     Some(dacl),
                     None,

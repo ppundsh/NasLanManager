@@ -238,16 +238,36 @@ unsafe fn add_icon(hwnd: HWND) {
     d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     d.uCallbackMessage = WM_TRAY;
     d.hIcon = nlm_fluent::win::app_icon(true);
-    set_tip(&mut d, &current_tip());
+    // A new icon (start, or Explorer restarted) shows this tip.
+    let tip = current_tip();
+    set_tip(&mut d, &tip);
+    tip.clone_into(&mut SHOWN_TIP.lock().unwrap_or_else(|p| p.into_inner()));
     let _ = Shell_NotifyIconW(NIM_ADD, &d);
     d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
 }
 
+/// The tooltip last given to the shell (status events come often; most change nothing).
+static SHOWN_TIP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// True when `tip` differs from what was last shown (and remembers it).
+fn tip_changed(tip: &str) -> bool {
+    let mut shown = SHOWN_TIP.lock().unwrap_or_else(|p| p.into_inner());
+    if *shown == tip {
+        return false;
+    }
+    tip.clone_into(&mut shown);
+    true
+}
+
 unsafe fn update_tip(hwnd: HWND) {
+    let tip = current_tip();
+    if !tip_changed(&tip) {
+        return;
+    }
     let mut d = icon_data(hwnd);
     d.uFlags = NIF_TIP | NIF_SHOWTIP;
-    set_tip(&mut d, &current_tip());
+    set_tip(&mut d, &tip);
     let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
 }
 
@@ -406,5 +426,16 @@ pub fn run() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The tooltip goes to the shell only when its text changes.
+    #[test]
+    fn tip_is_sent_only_when_it_changes() {
+        assert!(super::tip_changed("NasLanManager: 3 unread"));
+        assert!(!super::tip_changed("NasLanManager: 3 unread"));
+        assert!(super::tip_changed("NasLanManager: 4 unread"));
     }
 }

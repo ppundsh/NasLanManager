@@ -139,6 +139,14 @@ enum El {
     Button(Rect, FwdHit, String, bool, bool),
     /// Borderless button (a card's 測試 / 編輯 / 刪除): fill only when pointed at.
     Subtle(Rect, FwdHit, String, bool),
+    /// Flat text button with an optional icon and font (Tor ui-design §6.5): the page's
+    /// "+ 新增通道" in the action row, the help links in the editor.
+    Flat(Rect, FwdHit, String, Option<char>, Font, bool),
+    /// Tool icon button (Tor ui-design §6.5): 28 × 28, a Segoe Fluent Icons glyph.
+    Icon(Rect, FwdHit, char, bool),
+    /// Pill segmented control (Tor ui-design §6.2): the outer rect and each segment's
+    /// (rect, hit, label, selected).
+    Segments(Rect, Vec<(Rect, FwdHit, String, bool)>),
     Toggle(Rect, FwdHit, bool, bool),
     Input(Rect, Field, &'static str),
     /// The channel editor's box (above the darkened page).
@@ -157,10 +165,16 @@ impl El {
             | El::Label(r, _)
             | El::Button(r, ..)
             | El::Subtle(r, ..)
+            | El::Flat(r, ..)
+            | El::Icon(r, ..)
             | El::Toggle(r, ..)
             | El::Input(r, ..)
             | El::Trigger(r, ..)
             | El::Dialog(r) => r.y += dy,
+            El::Segments(r, segs) => {
+                r.y += dy;
+                segs.iter_mut().for_each(|g| g.0.y += dy);
+            }
             El::Menu(..) => {}
         }
     }
@@ -175,6 +189,14 @@ pub struct ForwardPage {
     editing: Editing,
     /// The rule dialog's severity drop-down is open.
     level_menu: bool,
+    /// Morphing chevrons of the drop-down buttons (Tor ui-design §5.4).
+    chevrons: nlm_fluent::widgets::Chevrons,
+    /// Switch knobs on standard springs (Tor ui-design §6.1), by the switch's hit.
+    toggles: nlm_fluent::widgets::Chevrons,
+    /// Segmented-control pill edges (Tor ui-design §6.2).
+    springs: nlm_fluent::widgets::Springs,
+    /// Hover fades of the controls (Tor ui-design §5.2).
+    hovers: nlm_fluent::widgets::Hovers,
     inputs: HashMap<Field, TextInput>,
     focus: Option<Field>,
     error: Option<String>,
@@ -185,6 +207,8 @@ pub struct ForwardPage {
     tests: HashMap<String, TestState>,
     pub connected: bool,
     pub commands: Vec<UiCommand>,
+    /// The time to paint at; `None` is the wall clock (tests set it).
+    pub clock: Option<std::time::Instant>,
 }
 
 /// Help pages opened from the channel editor.
@@ -276,13 +300,49 @@ fn new_id(taken: &[&str]) -> String {
     }
 }
 
+/// Segoe Fluent Icons: move a rule down / up.
+const GLYPH_DOWN: char = '\u{E74B}';
+const GLYPH_UP: char = '\u{E74A}';
+
+/// A pill segmented control at (x, y) (Tor ui-design §6.2): 28 high, each segment its text
+/// + 28 wide and 24 high, inset 2 px in the outer shape.
+fn segments(x: i32, y: i32, items: &[(FwdHit, String, bool)], dpi: u32, measure: &dyn Measure) -> El {
+    let s = |v| scale(v, dpi);
+    let inset = s(2);
+    let mut sx = x + inset;
+    let mut segs = Vec::with_capacity(items.len());
+    for (hit, label, selected) in items {
+        let w = measure.text_width(label, Font::Body) + s(28);
+        segs.push((
+            Rect::new(sx, y + inset, w, s(28) - 2 * inset),
+            *hit,
+            label.clone(),
+            *selected,
+        ));
+        sx += w;
+    }
+    El::Segments(Rect::new(x, y, sx - x + inset, s(28)), segs)
+}
+
 impl ForwardPage {
+    /// A drop-down chevron, a switch, a pill or a hover fade is still moving.
+    pub fn animating(&self, now: std::time::Instant) -> bool {
+        self.chevrons.animating(now)
+            || self.toggles.animating(now)
+            || self.springs.animating(now)
+            || self.hovers.animating(now)
+    }
+
     pub fn new(lang: Lang) -> Self {
         Self {
             lang,
             saved: None,
             draft: ForwardConfig::default(),
             secrets: HashMap::new(),
+            chevrons: nlm_fluent::widgets::Chevrons::default(),
+            toggles: nlm_fluent::widgets::Chevrons::default(),
+            springs: nlm_fluent::widgets::Springs::default(),
+            hovers: nlm_fluent::widgets::Hovers::default(),
             editing: Editing::None,
             level_menu: false,
             inputs: HashMap::new(),
@@ -295,6 +355,7 @@ impl ForwardPage {
             tests: HashMap::new(),
             connected: false,
             commands: Vec::new(),
+            clock: None,
         }
     }
 
@@ -776,11 +837,14 @@ impl ForwardPage {
                     Font::BodyStrong,
                     Tone::Primary,
                 ));
-                v.push(El::Button(
-                    Rect::new(x + cw - bw(add), y, bw(add), s(30)),
+                // The page's action row (Tor ui-design §6.5): "+ 新增通道" as a flat button.
+                let aw = widgets::flat_button_width(add, true, Font::Action, dpi, measure);
+                v.push(El::Flat(
+                    Rect::new(x + cw - aw, y + s(1), aw, s(m::FLAT_BUTTON_H)),
                     FwdHit::AddChannel,
                     add.into(),
-                    false,
+                    Some(widgets::GLYPH_ADD),
+                    Font::Action,
                     on,
                 ));
                 y += s(40);
@@ -801,8 +865,10 @@ impl ForwardPage {
                 for (i, c) in self.draft.channels.iter().enumerate() {
                     let card = Rect::new(x, y, cw, s(64));
                     v.push(El::Card(card));
-                    let right = card.right() - pad;
-                    let toggle = Rect::new(right - s(40), card.y + s(22), s(40), s(20));
+                    // Switch 30 px from the card's right, row-end flat buttons on its centre
+                    // line (Tor ui-design §6.1, §6.5).
+                    let cy = card.y + card.h / 2;
+                    let toggle = crate::form::toggle_rect(card.right(), cy, dpi);
                     v.push(El::Toggle(toggle, FwdHit::ChannelToggle(i), c.enabled, on));
                     let mut bx = toggle.x - s(16);
                     let mut buttons = Vec::new();
@@ -811,7 +877,7 @@ impl ForwardPage {
                         (FwdHit::ChannelEdit(i), tr(l, "編輯", "Edit")),
                         (FwdHit::ChannelTest(i), tr(l, "測試", "Test")),
                     ] {
-                        let w = bw(label);
+                        let w = crate::form::flat_w(measure, label, dpi);
                         bx -= w;
                         let enabled = on
                             && match hit {
@@ -821,12 +887,12 @@ impl ForwardPage {
                                 _ => true,
                             };
                         buttons.push(El::Subtle(
-                            Rect::new(bx, card.y + s(17), w, s(30)),
+                            Rect::new(bx, cy - s(m::FLAT_BUTTON_H) / 2, w, s(m::FLAT_BUTTON_H)),
                             hit,
                             label.into(),
                             enabled,
                         ));
-                        bx -= s(8);
+                        bx -= s(4);
                     }
                     v.extend(buttons);
                     let tw = (bx - card.x - pad).max(s(80));
@@ -854,11 +920,14 @@ impl ForwardPage {
                     Font::BodyStrong,
                     Tone::Primary,
                 ));
-                v.push(El::Button(
-                    Rect::new(x + cw - bw(add), y, bw(add), s(30)),
+                // The page's action row (Tor ui-design §6.5): "+ 新增規則" as a flat button.
+                let aw = widgets::flat_button_width(add, true, Font::Action, dpi, measure);
+                v.push(El::Flat(
+                    Rect::new(x + cw - aw, y + s(1), aw, s(m::FLAT_BUTTON_H)),
                     FwdHit::AddRule,
                     add.into(),
-                    false,
+                    Some(widgets::GLYPH_ADD),
+                    Font::Action,
                     on,
                 ));
                 y += s(40);
@@ -878,20 +947,33 @@ impl ForwardPage {
                 for (i, r) in self.draft.rules.iter().enumerate() {
                     let card = Rect::new(x, y, cw, s(64));
                     v.push(El::Card(card));
-                    let right = card.right() - pad;
-                    let toggle = Rect::new(right - s(40), card.y + s(22), s(40), s(20));
+                    let cy = card.y + card.h / 2;
+                    let toggle = crate::form::toggle_rect(card.right(), cy, dpi);
                     v.push(El::Toggle(toggle, FwdHit::RuleToggle(i), r.enabled, on));
                     let mut bx = toggle.x - s(16);
-                    for (hit, label, enabled) in [
-                        (FwdHit::RuleDelete(i), tr(l, "刪除", "Delete").to_string(), on),
-                        (FwdHit::RuleEdit(i), tr(l, "編輯", "Edit").to_string(), on),
-                        (FwdHit::RuleDown(i), "↓".to_string(), on && i + 1 < n),
-                        (FwdHit::RuleUp(i), "↑".to_string(), on && i > 0),
+                    let fy = cy - s(m::FLAT_BUTTON_H) / 2;
+                    for (hit, label) in [
+                        (FwdHit::RuleDelete(i), tr(l, "刪除", "Delete")),
+                        (FwdHit::RuleEdit(i), tr(l, "編輯", "Edit")),
                     ] {
-                        let w = if label.chars().count() == 1 { s(34) } else { bw(&label) };
+                        let w = crate::form::flat_w(measure, label, dpi);
                         bx -= w;
-                        v.push(El::Subtle(Rect::new(bx, card.y + s(17), w, s(30)), hit, label, enabled));
-                        bx -= s(8);
+                        v.push(El::Subtle(
+                            Rect::new(bx, fy, w, s(m::FLAT_BUTTON_H)),
+                            hit,
+                            label.into(),
+                            on,
+                        ));
+                        bx -= s(4);
+                    }
+                    // Move down / up: tool icon buttons (Tor ui-design §6.5).
+                    for (hit, glyph, enabled) in [
+                        (FwdHit::RuleDown(i), GLYPH_DOWN, on && i + 1 < n),
+                        (FwdHit::RuleUp(i), GLYPH_UP, on && i > 0),
+                    ] {
+                        bx -= s(28);
+                        v.push(El::Icon(Rect::new(bx, fy, s(28), s(28)), hit, glyph, enabled));
+                        bx -= s(4);
                     }
                     let tw = (bx - card.x - pad).max(s(80));
                     v.push(El::Text(
@@ -912,10 +994,11 @@ impl ForwardPage {
                 // ---- apply
                 let apply = tr(l, "套用（需要系統管理員）", "Apply (administrator)");
                 let dirty = self.dirty();
-                let a = Rect::new(x, y, bw(apply), s(32));
+                let bh = s(m::BUTTON_H);
+                let a = Rect::new(x, y, bw(apply), bh);
                 v.push(El::Button(a, FwdHit::Apply, apply.into(), true, on && dirty));
                 let revert = tr(l, "還原", "Revert");
-                let rv = Rect::new(a.right() + s(8), y, bw(revert), s(32));
+                let rv = Rect::new(a.right() + s(8), y, bw(revert).max(s(120)), bh);
                 v.push(El::Button(rv, FwdHit::Revert, revert.into(), false, on && dirty));
                 let failed: u64 = self
                     .saved
@@ -925,7 +1008,7 @@ impl ForwardPage {
                 if failed > 0 {
                     let retry = tr(l, "重送失敗的通知", "Retry failed");
                     v.push(El::Button(
-                        Rect::new(x + cw - bw(retry), y, bw(retry), s(32)),
+                        Rect::new(x + cw - bw(retry), y, bw(retry), bh),
                         FwdHit::RetryFailed,
                         retry.into(),
                         false,
@@ -1002,8 +1085,9 @@ impl ForwardPage {
             Rect::new(cx + s(280), ry, s(300), s(32)),
             tr(l, "嚴重度至少", "Severity at least").into(),
         ));
+        // A 28-high drop-down (Tor ui-design §6.3), centred on the 32-high input row.
         v.push(El::Trigger(
-            Rect::new(cx + s(280), ry, s(180), s(32)),
+            Rect::new(cx + s(280), ry + s(2), s(180), s(28)),
             FwdHit::LevelMenu,
             level_label(l, draft.when.min_severity).into(),
             self.level_menu,
@@ -1161,25 +1245,26 @@ impl ForwardPage {
             note.1,
         ));
         y += s(36);
+        // Done (primary) on the left, Cancel (standard) the same width (Tor ui-design §6.5).
         let done = tr(l, "完成", "Done");
         let cancel = tr(l, "取消", "Cancel");
-        let (dw, cw2) = (bw(done).max(s(100)), bw(cancel).max(s(100)));
-        let bx = x + (cw - dw - s(8) - cw2) / 2;
+        let w = bw(done).max(bw(cancel)).max(s(120));
+        let bx = x + (cw - 2 * w - s(8)) / 2;
         v.push(El::Button(
-            Rect::new(bx, y, dw, s(32)),
+            Rect::new(bx, y, w, s(m::BUTTON_H)),
             FwdHit::Done,
             done.into(),
-            false,
+            true,
             true,
         ));
         v.push(El::Button(
-            Rect::new(bx + dw + s(8), y, cw2, s(32)),
+            Rect::new(bx + w + s(8), y, w, s(m::BUTTON_H)),
             FwdHit::Cancel,
             cancel.into(),
             false,
             true,
         ));
-        y += s(32) + s(20);
+        y += s(m::BUTTON_H) + s(20);
         v[slot] = El::Dialog(Rect::new(x, top, cw, y - top));
         y + s(12)
     }
@@ -1228,16 +1313,19 @@ impl ForwardPage {
                 Rect::new(cx, ry, s(300), s(32)),
                 tr(l, "類型", "Type").into(),
             ));
-            for (k, name) in KINDS.iter().enumerate() {
-                let r = Rect::new(cx + k as i32 * s(92), ry, s(86), s(32));
-                v.push(El::Button(
-                    r,
-                    FwdHit::Kind(k),
-                    kind_label(l, name).into(),
-                    draft.kind.type_name() == *name,
-                    true,
-                ));
-            }
+            // One choice of six: a pill segmented control (Tor ui-design §6.2).
+            let items: Vec<(FwdHit, String, bool)> = KINDS
+                .iter()
+                .enumerate()
+                .map(|(k, name)| {
+                    (
+                        FwdHit::Kind(k),
+                        kind_label(l, name).to_string(),
+                        draft.kind.type_name() == *name,
+                    )
+                })
+                .collect();
+            v.push(segments(cx, ry + s(2), &items, dpi, measure));
             row(&mut ry);
         }
         v.push(El::Label(
@@ -1285,21 +1373,18 @@ impl ForwardPage {
                     Rect::new(cx + s(390), ry, s(200), s(32)),
                     tr(l, "安全連線", "Encryption").into(),
                 ));
-                for (k, sec) in SmtpSecurity::ALL.iter().enumerate() {
-                    let label = match sec {
-                        SmtpSecurity::None => tr(l, "無", "None"),
-                        SmtpSecurity::StartTls => "STARTTLS",
-                        SmtpSecurity::Tls => "SSL/TLS",
-                    };
-                    let r = Rect::new(cx + s(390) + k as i32 * s(104), ry, s(98), s(32));
-                    v.push(El::Button(
-                        r,
-                        FwdHit::Security(*sec),
-                        label.into(),
-                        security == sec,
-                        true,
-                    ));
-                }
+                let items: Vec<(FwdHit, String, bool)> = SmtpSecurity::ALL
+                    .iter()
+                    .map(|sec| {
+                        let label = match sec {
+                            SmtpSecurity::None => tr(l, "無", "None"),
+                            SmtpSecurity::StartTls => "STARTTLS",
+                            SmtpSecurity::Tls => "SSL/TLS",
+                        };
+                        (FwdHit::Security(*sec), label.to_string(), security == sec)
+                    })
+                    .collect();
+                v.push(segments(cx + s(390), ry + s(2), &items, dpi, measure));
                 row(&mut ry);
                 v.push(El::Label(
                     Rect::new(cx, ry, s(300), s(32)),
@@ -1386,9 +1471,17 @@ impl ForwardPage {
                     (FwdHit::Link(0), tr(l, "建立應用程式密碼 ↗", "Create an app password ↗")),
                     (FwdHit::Link(1), tr(l, "Google 說明 ↗", "Google help ↗")),
                 ] {
-                    let w = measure.text_width(label, Font::Body) + s(28);
-                    v.push(El::Button(Rect::new(bx, by, w, s(30)), hit, label.into(), false, true));
-                    bx += w + s(8);
+                    // Help and preset links are flat text buttons (Tor ui-design §6.5).
+                    let w = crate::form::flat_w(measure, label, dpi);
+                    v.push(El::Flat(
+                        Rect::new(bx, by, w, s(m::FLAT_BUTTON_H)),
+                        hit,
+                        label.into(),
+                        None,
+                        Font::Body,
+                        true,
+                    ));
+                    bx += w + s(4);
                 }
             }
             ChannelKind::Telegram { .. } => {
@@ -1488,9 +1581,13 @@ impl ForwardPage {
         let content_bottom = v[slot + 1..]
             .iter()
             .filter_map(|e| match e {
-                El::Text(r, ..) | El::Button(r, ..) | El::Subtle(r, ..) | El::Input(r, ..) | El::Toggle(r, ..) => {
-                    Some(r.bottom())
-                }
+                El::Text(r, ..)
+                | El::Button(r, ..)
+                | El::Subtle(r, ..)
+                | El::Flat(r, ..)
+                | El::Segments(r, ..)
+                | El::Input(r, ..)
+                | El::Toggle(r, ..) => Some(r.bottom()),
                 _ => None,
             })
             .max()
@@ -1498,7 +1595,7 @@ impl ForwardPage {
         let mut y = content_bottom + s(20);
         let label = tr(l, "傳送測試訊息", "Send a test message");
         let busy = self.tests.get(&draft.id) == Some(&TestState::Busy);
-        let tb = Rect::new(cx, y, bw(label), s(32));
+        let tb = Rect::new(cx, y, bw(label), s(m::BUTTON_H));
         v.push(El::Button(tb, FwdHit::EditorTest, label.into(), false, !busy));
         let shown = match self.tests.get(&draft.id) {
             Some(TestState::Busy) => Some((tr(l, "測試中…", "Testing…").to_string(), Tone::Caution)),
@@ -1539,25 +1636,26 @@ impl ForwardPage {
             note.1,
         ));
         y += s(36);
+        // Done (primary) on the left, Cancel (standard) the same width (Tor ui-design §6.5).
         let done = tr(l, "完成", "Done");
         let cancel = tr(l, "取消", "Cancel");
-        let (dw, cw2) = (bw(done).max(s(100)), bw(cancel).max(s(100)));
-        let bx = x + (cw - dw - s(8) - cw2) / 2;
+        let w = bw(done).max(bw(cancel)).max(s(120));
+        let bx = x + (cw - 2 * w - s(8)) / 2;
         v.push(El::Button(
-            Rect::new(bx, y, dw, s(32)),
+            Rect::new(bx, y, w, s(m::BUTTON_H)),
             FwdHit::Done,
             done.into(),
-            false,
+            true,
             true,
         ));
         v.push(El::Button(
-            Rect::new(bx + dw + s(8), y, cw2, s(32)),
+            Rect::new(bx + w + s(8), y, w, s(m::BUTTON_H)),
             FwdHit::Cancel,
             cancel.into(),
             false,
             true,
         ));
-        y += s(32) + s(20);
+        y += s(m::BUTTON_H) + s(20);
         v[slot] = El::Dialog(Rect::new(x, top, cw, y - top));
         y + s(12)
     }
@@ -1864,7 +1962,19 @@ impl ForwardPage {
                         return Some(FwdHit::Input(*f));
                     }
                 }
-                El::Button(r, h, _, _, true) | El::Subtle(r, h, _, true) if r.contains(x, y) => return Some(*h),
+                El::Button(r, h, _, _, true)
+                | El::Subtle(r, h, _, true)
+                | El::Flat(r, h, _, _, _, true)
+                | El::Icon(r, h, _, true)
+                    if r.contains(x, y) =>
+                {
+                    return Some(*h)
+                }
+                El::Segments(_, segs) => {
+                    if let Some(g) = segs.iter().find(|g| g.0.contains(x, y)) {
+                        return Some(g.1);
+                    }
+                }
                 El::Toggle(r, h, _, true) if r.inflate(grow).contains(x, y) => return Some(*h),
                 _ => {}
             }
@@ -2266,7 +2376,9 @@ impl ForwardPage {
         self.bar(panel, dpi, measure).paint(out, self.scroll, active, t, dpi);
         // The channel editor: the page behind is darkened and takes no clicks.
         if let Some(d) = self.dialog(panel, dpi, measure) {
+            let from = out.ops.len();
             widgets::scrim(out, panel, t);
+            out.overlay = Some((from, out.ops.len()));
             let mut f = Frame::default();
             self.paint_els(&mut f, d, &state, &color, hover, t, dpi, measure);
             out.append_clipped(f, panel);
@@ -2286,6 +2398,7 @@ impl ForwardPage {
         measure: &dyn Measure,
     ) {
         let s = |v| scale(v, dpi);
+        let now = self.clock.unwrap_or_else(std::time::Instant::now);
         let mut inputs = Vec::new();
         let mut menus = Vec::new();
         for e in els {
@@ -2301,13 +2414,39 @@ impl ForwardPage {
                     Align::Left,
                 ),
                 El::Button(r, h, label, selected, enabled) => {
-                    widgets::button(f, r, &label, selected, state(h, enabled), t, dpi)
+                    let st = state(h, enabled);
+                    let amt = self.hover_fade(h, st, now);
+                    widgets::button_with(f, r, &label, selected, st, amt, t, dpi)
                 }
-                El::Subtle(r, h, label, enabled) => widgets::subtle_button(f, r, &label, state(h, enabled), t, dpi),
-                El::Trigger(r, h, label, open) => nlm_fluent::flyout::combo(f, r, &label, state(h, true), open, t, dpi),
+                El::Subtle(r, h, label, enabled) => {
+                    let st = state(h, enabled);
+                    let amt = self.hover_fade(h, st, now);
+                    widgets::subtle_button_with(f, r, &label, st, amt, t, dpi)
+                }
+                El::Flat(r, h, label, icon, font, enabled) => {
+                    let st = state(h, enabled);
+                    let amt = self.hover_fade(h, st, now);
+                    widgets::flat_button_with(f, r, icon, &label, font, st, amt, t, dpi)
+                }
+                El::Icon(r, h, glyph, enabled) => {
+                    let st = state(h, enabled);
+                    let amt = self.hover_fade(h, st, now);
+                    widgets::icon_button_with(f, r, glyph, st, amt, t, dpi)
+                }
+                El::Segments(outer, segs) => self.paint_segments(f, outer, &segs, state, now, t, dpi),
+                El::Trigger(r, h, label, open) => {
+                    let p = self
+                        .chevrons
+                        .progress(&format!("{h:?}"), open, std::time::Instant::now());
+                    nlm_fluent::flyout::combo(f, r, &label, state(h, true), open, p, t, dpi)
+                }
                 El::Menu(fl, acts) => menus.push((fl, acts)),
                 El::Toggle(r, h, on, enabled) => {
-                    widgets::toggle(f, r, if on { 1.0 } else { 0.0 }, hover == Some(h), !enabled, t, dpi)
+                    // The knob on a standard spring, the hover fading (Tor ui-design §6.1).
+                    let key = format!("{h:?}");
+                    let progress = self.toggles.progress(&key, on, now);
+                    let amt = self.hovers.amount(&key, enabled && hover == Some(h), now);
+                    widgets::toggle_with(f, r, progress, amt, !enabled, t, dpi)
                 }
                 El::Input(r, field, placeholder) => inputs.push((r, field, placeholder)),
             }
@@ -2336,6 +2475,72 @@ impl ForwardPage {
         }
     }
 
+    /// A control's hover amount, fading over 0.12 s (Tor ui-design §5.2).
+    fn hover_fade(&mut self, h: FwdHit, st: Interaction, now: std::time::Instant) -> f32 {
+        let on = matches!(st, Interaction::Hover | Interaction::Pressed);
+        self.hovers.amount(&format!("{h:?}"), on, now)
+    }
+
+    /// A pill segmented control (Tor ui-design §6.2): the accent pill's left and right edges
+    /// each follow a standard spring, kept inside the outer shape; a segment's text turns
+    /// white as the pill covers it; unselected segments fade in a hover fill.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_segments(
+        &mut self,
+        f: &mut Frame,
+        outer: Rect,
+        segs: &[(Rect, FwdHit, String, bool)],
+        state: &dyn Fn(FwdHit, bool) -> Interaction,
+        now: std::time::Instant,
+        t: &Theme,
+        dpi: u32,
+    ) {
+        let s = |v| scale(v, dpi);
+        f.round_rect(outer, s(7) as f32, t.btn_bg, 1.0, None);
+        let (lo, hi) = ((outer.x + s(2)) as f32, (outer.right() - s(2)) as f32);
+        let mut pill = None;
+        if let (Some(sel), Some(first)) = (segs.iter().find(|g| g.3), segs.first()) {
+            let key = format!("segments {:?}", first.1);
+            let l = self
+                .springs
+                .follow(&format!("{key} l"), sel.0.x as f32, now)
+                .clamp(lo, hi);
+            let r = self
+                .springs
+                .follow(&format!("{key} r"), sel.0.right() as f32, now)
+                .clamp(lo, hi)
+                .max(l + 1.0);
+            pill = Some((l, r));
+            f.round_rect(
+                Rect::new(l.round() as i32, sel.0.y, (r - l).round() as i32, sel.0.h),
+                s(m::RADIUS_BUTTON) as f32,
+                t.accent.base,
+                1.0,
+                None,
+            );
+        }
+        for (r, h, label, selected) in segs {
+            let st = state(*h, true);
+            let hot = self.hovers.amount(
+                &format!("{h:?}"),
+                !*selected && matches!(st, Interaction::Hover | Interaction::Pressed),
+                now,
+            );
+            if hot > 0.0 {
+                f.round_rect(*r, s(m::RADIUS_BUTTON) as f32, t.btn_hover_bg, hot, None);
+            }
+            let covered = pill.map_or(0.0, |(l, rr): (f32, f32)| {
+                let overlap = (rr.min(r.right() as f32) - l.max(r.x as f32)).max(0.0);
+                (overlap / r.w.max(1) as f32).clamp(0.0, 1.0)
+            });
+            let fg = nlm_fluent::color::lerp(t.text_primary, t.accent.on_accent(), covered);
+            f.text(*r, label.clone(), Font::Body, fg, Align::Center);
+            if st == Interaction::Pressed {
+                widgets::press_overlay(f, *r, t, dpi);
+            }
+        }
+    }
+
     fn editing_secret_stored(&self) -> bool {
         match &self.editing {
             Editing::Channel { draft, .. } => self.secret_stored(&draft.id),
@@ -2359,6 +2564,185 @@ mod tests {
             receivers: Default::default(),
         })));
         p
+    }
+
+    /// Where the control `h` is drawn.
+    fn find(els: &[El], h: FwdHit) -> Option<Rect> {
+        els.iter().find_map(|e| match e {
+            El::Button(r, x, ..) | El::Subtle(r, x, ..) | El::Flat(r, x, ..) | El::Icon(r, x, ..) if *x == h => {
+                Some(*r)
+            }
+            El::Segments(_, segs) => segs.iter().find(|g| g.1 == h).map(|g| g.0),
+            _ => None,
+        })
+    }
+
+    fn channel(enabled: bool) -> Channel {
+        Channel {
+            id: "c1".into(),
+            name: "ntfy".into(),
+            enabled,
+            kind: ChannelKind::Ntfy {
+                server: "https://ntfy.sh".into(),
+                topic: "t".into(),
+            },
+        }
+    }
+
+    /// The forward page against Tor ui-design §6.1–6.5: "+ 新增通道 / 新增規則" are flat
+    /// buttons with an icon in the action row (14.5 px); a card's actions are row-end flat
+    /// buttons on the switch's centre line, the switch 30 px from the right; the channel type
+    /// and the encryption are pill segmented controls; the help links are flat buttons;
+    /// Done is the primary button left of Cancel, both at least 120 wide.
+    #[test]
+    fn controls_follow_the_design_manual() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 860);
+        let mut p = page();
+        p.draft.channels.push(channel(true));
+        let rule = |id: &str| Rule {
+            id: id.into(),
+            name: id.into(),
+            enabled: true,
+            when: Match::default(),
+            then: Actions::default(),
+        };
+        p.draft.rules.push(rule("a"));
+        p.draft.rules.push(rule("b"));
+        let (els, _) = p.build(panel, 96, &m);
+        for h in [FwdHit::AddChannel, FwdHit::AddRule] {
+            assert!(
+                els.iter().any(|e| matches!(e,
+                    El::Flat(r, x, _, Some(widgets::GLYPH_ADD), Font::Action, true) if *x == h && r.h == 28)),
+                "{h:?}"
+            );
+        }
+        assert!(!els
+            .iter()
+            .any(|e| matches!(e, El::Button(_, FwdHit::AddChannel | FwdHit::AddRule, ..))));
+        let toggle = els
+            .iter()
+            .find_map(|e| match e {
+                El::Toggle(r, FwdHit::ChannelToggle(0), ..) => Some(*r),
+                _ => None,
+            })
+            .unwrap();
+        let card = els
+            .iter()
+            .filter_map(|e| match e {
+                El::Card(r) if r.contains(toggle.x, toggle.y) => Some(*r),
+                _ => None,
+            })
+            .next_back()
+            .unwrap();
+        assert_eq!(card.right() - toggle.right(), 30);
+        for h in [FwdHit::ChannelTest(0), FwdHit::ChannelEdit(0), FwdHit::ChannelDelete(0)] {
+            let r = find(&els, h).unwrap();
+            assert!(els.iter().any(|e| matches!(e, El::Subtle(_, x, ..) if *x == h)));
+            assert_eq!(
+                (r.h, r.y + r.h / 2),
+                (28, toggle.y + toggle.h / 2),
+                "{h:?} on the switch's line"
+            );
+        }
+        assert!(els
+            .iter()
+            .any(|e| matches!(e, El::Icon(_, FwdHit::RuleDown(0), _, true))));
+        assert!(els
+            .iter()
+            .any(|e| matches!(e, El::Icon(_, FwdHit::RuleUp(0), _, false))));
+        // The channel editor.
+        p.click(FwdHit::AddChannel);
+        p.click(FwdHit::Kind(0));
+        let d = p.dialog(panel, 96, &m).unwrap();
+        let segs: Vec<_> = d
+            .iter()
+            .filter_map(|e| match e {
+                El::Segments(o, g) => Some((*o, g.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(segs.len(), 2, "type and encryption");
+        assert_eq!(segs[0].1.len(), 6);
+        assert_eq!(segs[0].0.h, 28);
+        assert!(segs[0].1.iter().all(|g| g.0.h == 24));
+        assert!(segs[0].1[0].3, "e-mail selected");
+        for h in [FwdHit::GmailPreset, FwdHit::Link(0), FwdHit::Link(1)] {
+            assert!(d
+                .iter()
+                .any(|e| matches!(e, El::Flat(r, x, _, None, Font::Body, true) if *x == h && r.h == 28)));
+        }
+        let done = d.iter().find_map(|e| match e {
+            El::Button(r, FwdHit::Done, _, true, true) => Some(*r),
+            _ => None,
+        });
+        let cancel = d.iter().find_map(|e| match e {
+            El::Button(r, FwdHit::Cancel, _, false, true) => Some(*r),
+            _ => None,
+        });
+        let (done, cancel) = (done.expect("Done is primary"), cancel.unwrap());
+        assert!(done.x < cancel.x && done.w == cancel.w && done.w >= 120 && done.h == 30);
+    }
+
+    /// Tor ui-design §6.1: a forward-page switch moves on a standard spring (no jump), the
+    /// first sight settled; §6.2: the type pill slides with its two edges on springs.
+    #[test]
+    fn switches_and_pill_animate() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 860);
+        let t = Theme::new(true, nlm_fluent::theme::Accent::default());
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let mut p = page();
+        p.draft.channels.push(channel(false));
+        let knob = |p: &mut ForwardPage, at| {
+            p.clock = Some(at);
+            let mut f = Frame::default();
+            p.paint(&mut f, panel, 96, &t, &m, None, None);
+            f.ops
+                .iter()
+                .find_map(|o| match o {
+                    nlm_fluent::frame::Op::Circle { cx, .. } => Some(*cx),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let off = knob(&mut p, t0);
+        assert!(!p.animating(t0), "first sight is settled");
+        p.click(FwdHit::ChannelToggle(0));
+        assert!(p.draft.channels[0].enabled);
+        let _ = knob(&mut p, t0);
+        let mid = knob(&mut p, ms(40));
+        assert!(p.animating(ms(40)));
+        let end = knob(&mut p, ms(2000));
+        assert!(mid > off && mid < end, "{off} {mid} {end}");
+        assert!((end - off - 20.0).abs() < 0.01, "knob moves 20 px");
+        // The pill.
+        p.click(FwdHit::AddChannel);
+        p.click(FwdHit::Kind(0));
+        let pill = |p: &mut ForwardPage, at| {
+            p.clock = Some(at);
+            let mut f = Frame::default();
+            p.paint(&mut f, panel, 96, &t, &m, None, None);
+            f.ops
+                .iter()
+                .find_map(|o| match o {
+                    nlm_fluent::frame::Op::RoundRect { rect, fill, .. } if *fill == t.accent.base && rect.h == 24 => {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let a = pill(&mut p, ms(3000));
+        p.click(FwdHit::Kind(3));
+        let _ = pill(&mut p, ms(3000));
+        let b = pill(&mut p, ms(3050));
+        let c = pill(&mut p, ms(6000));
+        assert!(b.x > a.x && b.x < c.x, "{a:?} {b:?} {c:?}");
+        let d = p.dialog(panel, 96, &m).unwrap();
+        let target = find(&d, FwdHit::Kind(3)).unwrap();
+        assert_eq!((c.x, c.w), (target.x, target.w));
     }
 
     fn type_into(p: &mut ForwardPage, f: Field, text: &str) {
@@ -2494,12 +2878,7 @@ mod tests {
         p.click(FwdHit::AddChannel);
         p.click(FwdHit::Kind(0)); // e-mail
         let d = p.dialog(panel, 96, &m).expect("a dialog");
-        let button = |els: &[El], h: FwdHit| {
-            els.iter().find_map(|e| match e {
-                El::Button(r, x, ..) | El::Subtle(r, x, ..) if *x == h => Some(*r),
-                _ => None,
-            })
-        };
+        let button = |els: &[El], h: FwdHit| find(els, h);
         let bx = match d.first() {
             Some(El::Dialog(r)) => *r,
             _ => panic!("the box comes first"),

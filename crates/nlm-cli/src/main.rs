@@ -13,8 +13,11 @@
 //!   smtp                       state of the e-mail receiver
 //!   smtp password <pw> | --clear   set / clear its login password (elevated)
 //!   syslog                     state of the syslog receiver
+//!   ntp                        state of the time server (NTP)
+//!   ntp query <host> [port]    ask a time server once (no service needed)
 //!   snmp                       state of the SNMP trap receiver
 //!   snmp password auth|priv <pw> | --clear   set / clear the SNMPv3 passwords (elevated)
+//!   snmp v3 reset              forget the SNMPv3 senders' boots / time (elevated; after a NAS reset)
 //!   snmp send-test <host> [port] [community] [text]   send a v2c test trap (no service needed)
 //!   snmp send-test-v3 <host> <port> <user> <none|md5|sha> <authpw|-> <none|des|aes> <privpw|->
 //!                     [text] [--twice]   an SNMPv3 test trap (--twice: send it again, a replay)
@@ -33,6 +36,7 @@
 //!                              commands without UAC until 15 minutes pass unused)
 //!   ups history [hours]        samples and statistics (default 24 h)
 //!   ups cancel                 cancel the low-battery countdown
+//!   ups calibration reset      forget the runtime learned from discharges (elevated; new battery)
 //!   ups password <pw> | --clear   the NUT password (elevated)
 //!   nas | nas refresh          NAS status (QNAP) / read it now
 //!   nas test <url> [user|-] [password]   log in and read once (omitted / "-": the stored one)
@@ -154,12 +158,16 @@ fn build_request(args: &[String]) -> Request {
             },
             Some("scan") => Request::UpsScan(rest.get(1).cloned().unwrap_or_else(|| usage())),
             Some("commands") => Request::UpsCommands,
-            Some("run") => Request::UpsRun(rest.get(1).cloned().unwrap_or_else(|| usage())),
+            Some("run") => match rest.get(1) {
+                Some(cmd) if nlm_core::ups::is_command_name(cmd) => Request::UpsRun(cmd.clone()),
+                _ => usage(),
+            },
             Some("history") => Request::UpsHistory {
                 hours: rest.get(1).and_then(|h| h.parse().ok()).unwrap_or(24),
                 max: 60,
             },
             Some("cancel") => Request::CancelShutdown,
+            Some("calibration") if rest.get(1).map(String::as_str) == Some("reset") => Request::ResetUpsCalibration,
             Some("password") => match rest.get(1).map(String::as_str) {
                 Some("--clear") => Request::SetUpsPassword(None),
                 Some(p) => Request::SetUpsPassword(Some(p.to_string())),
@@ -215,12 +223,17 @@ fn build_request(args: &[String]) -> Request {
             (Some("token"), Some(t)) => Request::SetWebhookToken(Some(t.to_string())),
             _ => usage(),
         },
+        "ntp" => match rest.first().map(String::as_str) {
+            None => Request::NtpStatus,
+            _ => usage(),
+        },
         "snmp" => match (
             rest.first().map(String::as_str),
             rest.get(1).map(String::as_str),
             rest.get(2),
         ) {
             (None, _, _) => Request::SnmpStatus,
+            (Some("v3"), Some("reset"), None) => Request::ResetSnmpState,
             (Some("password"), Some(which @ ("auth" | "priv")), Some(p)) => {
                 let v = Some((p != "--clear").then(|| p.clone()));
                 if which == "auth" {
@@ -332,11 +345,8 @@ fn rest_passwords(args: &[String]) -> [Option<Option<String>>; 7] {
 /// "forward_secrets" of an apply-config file: channel id → Some(value) / None (clear).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn forward_secrets(args: &[String]) -> Vec<(String, Option<String>)> {
-    let text = args
-        .get(2)
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .unwrap_or_default();
-    forward_secrets_in(&text)
+    // The same bytes as the configuration and the other secrets (hash-checked, read once).
+    forward_secrets_in(&config_text(args).unwrap_or_default())
 }
 
 fn forward_secrets_in(text: &str) -> Vec<(String, Option<String>)> {
@@ -385,7 +395,9 @@ fn print(resp: &Response) {
     match resp {
         Response::Dhcp(st) => print!("{}", st.render(now_unix())),
         Response::Smtp(st) => print!("{}", st.render(now_unix() as i64)),
-        Response::Syslog(st) | Response::Snmp(st) | Response::Webhook(st) => print!("{}", st.render(now_unix() as i64)),
+        Response::Syslog(st) | Response::Snmp(st) | Response::Webhook(st) | Response::Ntp(st) => {
+            print!("{}", st.render(now_unix() as i64))
+        }
         Response::Certificate(Some(c)) => print!("{}", c.render(now_unix() as i64)),
         Response::Forward(st) => print!("{}", st.render(now_unix() as i64)),
         Response::Ups(st) => print!("{}", st.render(now_unix() as i64)),
@@ -623,6 +635,14 @@ async fn run(_dev: bool, args: Vec<String>) -> Result<(), Box<dyn std::error::Er
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Ask a time server, as the NAS would (no service needed).
+    if args.first().map(String::as_str) == Some("ntp") && args.get(1).map(String::as_str) == Some("query") {
+        if let Err(e) = ntp_query(&args[2..]) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // A test trap, as a NAS would send it (no service needed).
     if args.first().map(String::as_str) == Some("snmp") && args.get(1).map(String::as_str) == Some("send-test-v3") {
         if let Err(e) = snmp_send_test_v3(&args[2..]) {
@@ -682,6 +702,41 @@ async fn main() {
 
 /// `snmp send-test <host> [port] [community] [text]`: an SNMPv2c trap with a QNAP-style
 /// warning OID and the text as a varbind.
+/// `ntp query <host> [port]`: one request, prints stratum, offset and delay.
+fn ntp_query(args: &[String]) -> Result<(), String> {
+    let host = args.first().ok_or("usage: nlm-cli ntp query <host> [port]")?;
+    let port: u16 = match args.get(1) {
+        Some(p) => p.parse().map_err(|_| format!("bad port: {p}"))?,
+        None => 123,
+    };
+    let since = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+    };
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
+    let req = nlm_core::ntp::request(since());
+    sock.send_to(&req, (host.as_str(), port)).map_err(|e| e.to_string())?;
+    let mut b = [0u8; 512];
+    let n = sock.recv(&mut b).map_err(|e| format!("no answer: {e}"))?;
+    let r = nlm_core::ntp::read_reply(&b[..n], &req, since()).ok_or("not an answer to this request")?;
+    println!(
+        "stratum {}  refid {}  offset {:+.3} ms  delay {:.3} ms{}",
+        r.stratum,
+        String::from_utf8_lossy(&r.refid),
+        r.offset * 1000.0,
+        r.delay * 1000.0,
+        if r.leap == 3 {
+            "  (server clock not synchronized)"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
 fn snmp_send_test(args: &[String]) -> Result<(), String> {
     let host = args
         .first()
@@ -766,6 +821,36 @@ fn now_unix() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// The secrets come from the bytes whose hash was checked, never from a second read: a
+    /// file swapped after the check (while UAC was shown) must not reach the service.
+    #[test]
+    fn forward_secrets_ignore_a_file_swapped_after_the_check() {
+        let dir = std::env::temp_dir().join(format!("nlm-cli-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("apply.json");
+        let original = r#"{"forward_secrets":{"discord":"https://discord.com/api/webhooks/1/ok"}}"#;
+        std::fs::write(&path, original).unwrap();
+        let hash = nlm_core::update_core::hex(&nlm_core::update_core::sha256(original.as_bytes()));
+        let args: Vec<String> = ["nlm-cli", "network", path.to_str().unwrap(), "--sha256", &hash]
+            .map(String::from)
+            .to_vec();
+        assert!(super::config_text(&args).is_ok());
+        std::fs::write(
+            &path,
+            r#"{"forward_secrets":{"discord":"https://attacker.example/hook"}}"#,
+        )
+        .unwrap();
+        let got = super::forward_secrets(&args);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            got,
+            vec![(
+                "discord".to_string(),
+                Some("https://discord.com/api/webhooks/1/ok".to_string())
+            )]
+        );
+    }
+
     #[test]
     fn forward_secrets_from_the_file() {
         let v = super::forward_secrets_in(r#"{"forward_secrets":{"tg":"123:abc","old":null,"bad":5}}"#);

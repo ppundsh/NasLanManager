@@ -133,6 +133,10 @@ impl App for Center {
         self.cc.text_cursor()
     }
 
+    fn titlebar_client(&self, x: i32, y: i32) -> bool {
+        self.cc.titlebar_client(x, y)
+    }
+
     fn key(&mut self, k: &win::Key, e: &EventCx) -> win::KeyReply {
         let r = self.cc.key(k, &cx(e));
         self.flush();
@@ -159,8 +163,17 @@ impl App for Center {
 
     fn closed(&mut self) {
         WINDOW.store(0, Ordering::Release);
+        ALIVE.store(false, Ordering::Release);
         link::send(Command::CloseInbox);
     }
+}
+
+/// The control center exists or is being opened: answers to its requests are kept for it.
+static ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the control center exists or is opening (any thread).
+pub fn is_open() -> bool {
+    ALIVE.load(Ordering::Acquire)
 }
 
 /// Opens the control center, or brings the open one to the front (UI thread).
@@ -172,6 +185,8 @@ pub fn open(lang: Lang) {
     }
     // Answers meant for a window that has since closed.
     drop(link::take_events());
+    // Before the first requests go out, so their answers are kept.
+    ALIVE.store(true, Ordering::Release);
     let mut center = Center {
         cc: ControlCenter::new(lang, view(), utc_offset()),
     };
@@ -180,7 +195,11 @@ pub fn open(lang: Lang) {
     }
     // The inbox page queues its first load; send it now.
     center.flush();
-    if let Some(h) = win::open(Box::new(center)) {
+    let Some(h) = win::open(Box::new(center)) else {
+        ALIVE.store(false, Ordering::Release);
+        return;
+    };
+    {
         WINDOW.store(h, Ordering::Release);
         // Data published before the window existed would otherwise wait for the next change.
         win::wake(h);

@@ -162,6 +162,9 @@ pub struct SyslogStatus {
     /// SNMPv3 state (the SNMP receiver only).
     #[serde(default)]
     pub v3: Option<SnmpV3Status>,
+    /// This PC's clock as Windows Time last reported it (the time server only).
+    #[serde(default)]
+    pub clock: Option<crate::ntp::Clock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

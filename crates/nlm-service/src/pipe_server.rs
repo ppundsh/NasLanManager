@@ -87,7 +87,8 @@ async fn client(app: Arc<App>, pipe: NamedPipeServer) -> Result<(), nlm_ipc::Ipc
                 .await;
             continue;
         }
-        let elevated = *elevated.get_or_insert_with(|| nlm_ipc::pipe::client_token_elevated(raw as _));
+        // SAFETY: `raw` is this connection's server handle, kept open by `rd`/`wr` for the loop.
+        let elevated = *elevated.get_or_insert_with(|| unsafe { nlm_ipc::pipe::client_token_elevated(raw as _) });
         let allowed = elevated || (frame.body.grantable() && peer.is_some_and(|(p, s)| app.granted(p, s)));
         let body = app.handle(frame.body, allowed).await;
         if out_tx.send(ServerFrame::Reply { id: frame.id, body }).await.is_err() {

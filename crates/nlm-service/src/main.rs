@@ -32,7 +32,10 @@ pub async fn run(dev: bool, mut shutdown: watch::Receiver<bool>) -> Result<(), B
             use nlm_service::winsec;
             // H2: the folder itself a junction / link (into a folder some user controls):
             // moved aside, a real one made.
-            if dir.exists() && (winsec::has_reparse_point(&dir) && is_link(&dir)) {
+            // A junction or link anywhere inside (planted while the folder was still
+            // writable by a user) is handled before the tree reset, so the reset never runs
+            // through one into a folder elsewhere (2026-12 review).
+            if dir.exists() && winsec::has_reparse_point(&dir) {
                 let aside = winsec::replace_untrusted(&dir)?;
                 eprintln!("data folder was a link; moved to {}", aside.display());
             }
@@ -107,6 +110,7 @@ pub async fn run(dev: bool, mut shutdown: watch::Receiver<bool>) -> Result<(), B
     app.attach_smtp(nlm_service::smtp::start(app.clone(), shutdown.clone()));
     app.attach_syslog(nlm_service::syslog::start(app.clone(), shutdown.clone()));
     app.attach_snmp(nlm_service::snmp::start(app.clone(), shutdown.clone()));
+    app.attach_ntp(nlm_service::ntp::start(app.clone(), shutdown.clone()));
     app.attach_webhook(nlm_service::webhook::start(app.clone(), shutdown.clone()));
     app.attach_forward(nlm_service::forward::start(app.clone(), shutdown.clone()));
     app.attach_ups(nlm_service::ups::start(app.clone(), shutdown.clone()));
@@ -164,13 +168,6 @@ fn console() {
             std::process::exit(1);
         }
     });
-}
-
-/// The path itself is a reparse point (not something inside it).
-#[cfg(windows)]
-fn is_link(p: &std::path::Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & 0x400 != 0)
 }
 
 /// Undoes the recorded network changes of the installed service (uninstall).

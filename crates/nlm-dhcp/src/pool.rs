@@ -219,8 +219,13 @@ impl Pool {
         }
     }
 
-    /// The client found the address in use (ARP conflict).
+    /// The client found the address in use (ARP conflict). Only the client that was offered
+    /// or given `ip` may decline it; a decline from anyone else is ignored, so a host on the
+    /// link cannot put another client's address on probation.
     pub fn decline(&mut self, mac: &str, ip: Ipv4Addr, now: u64) {
+        if !self.leases.get(mac).is_some_and(|l| l.ip == ip) {
+            return;
+        }
         self.release(mac, ip);
         self.probation.insert(ip, now + PROBATION_SECS);
     }
@@ -305,8 +310,28 @@ mod tests {
     #[test]
     fn decline_puts_address_on_probation() {
         let mut p = pool(false);
+        assert_eq!(p.offer(OTHER, None, 0), Some(Ipv4Addr::new(10, 77, 0, 100)));
         p.decline(OTHER, Ipv4Addr::new(10, 77, 0, 100), 0);
         assert_eq!(p.offer(OTHER, None, 1), Some(Ipv4Addr::new(10, 77, 0, 101)));
+    }
+
+    /// DHCPDECLINE carries no proof: only the client that was given the address may decline
+    /// it. Anyone else on the link must not be able to lock the NAS out of its reservation.
+    #[test]
+    fn decline_from_a_stranger_is_ignored() {
+        let nas_ip = Ipv4Addr::new(10, 77, 0, 92);
+        let mut p = pool(false);
+        p.decline("de:ad:be:ef:00:01", nas_ip, 0);
+        assert!(p.request(NAS, nas_ip, 1).is_ok());
+        // Not even with a lease of its own on another address.
+        let mut p = pool(false);
+        assert_eq!(p.offer(OTHER, None, 0), Some(Ipv4Addr::new(10, 77, 0, 100)));
+        p.decline(OTHER, nas_ip, 0);
+        assert!(p.request(NAS, nas_ip, 1).is_ok());
+        // An address nobody was given stays free too.
+        let mut p = pool(false);
+        p.decline(OTHER, Ipv4Addr::new(10, 77, 0, 100), 0);
+        assert_eq!(p.offer(OTHER, None, 1), Some(Ipv4Addr::new(10, 77, 0, 100)));
     }
 
     #[test]

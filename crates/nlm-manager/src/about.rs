@@ -4,7 +4,8 @@
 
 use crate::bridge::{ConfigChange, UiCommand, UiEvent};
 use crate::form::{
-    begin_card, bw, card_header, end_card, header_mid, seam, El, Form, FormPage, Tone, CHEVRON_DOWN, CHEVRON_UP,
+    begin_card, begin_dialog, bw, card_header, end_card, end_dialog, fold_begin, fold_end, header_mid, seam, El, Form,
+    FormPage, Tone,
 };
 use crate::text::{tr, Lang};
 use nlm_core::update::{UpdateConfig, UpdateInfo};
@@ -24,6 +25,23 @@ pub enum AboutHit {
     ToggleSbom,
     /// Save the SBOM as CycloneDX JSON in Downloads.
     ExportSbom,
+    /// The release page of the newest version (or the releases list).
+    ReleaseNotes,
+    /// Opens the licence dialog.
+    ViewLicense,
+    /// In the licence dialog: the full GPL text on gnu.org.
+    FullLicense,
+    /// In the licence dialog: the source code repository.
+    Source,
+    CloseLicense,
+}
+
+/// The notice of the files ported from WinNUT-Client-RS (crates/nlm-nut/LICENSE-MIT).
+const WINNUT_MIT: &str = include_str!("../../nlm-nut/LICENSE-MIT");
+
+/// Width of a flat text button (doc §6.5: text + 20, at least 54).
+fn flat_w(ms: &dyn Measure, label: &str, dpi: u32) -> i32 {
+    (ms.text_width(label, Font::Body) + scale(20, dpi)).max(scale(54, dpi))
 }
 
 pub struct AboutPage {
@@ -41,6 +59,7 @@ pub struct AboutPage {
     pub cmds: Vec<UiCommand>,
     sbom_open: bool,
     exported: Option<Result<String, String>>,
+    license_open: bool,
 }
 
 /// Saves the CycloneDX SBOM in the user's Downloads folder (or the temp folder).
@@ -72,6 +91,7 @@ impl AboutPage {
             cmds: Vec::new(),
             sbom_open: false,
             exported: None,
+            license_open: false,
         }
     }
 
@@ -137,6 +157,22 @@ impl FormPage for AboutPage {
         match h {
             AboutHit::ToggleSbom => self.sbom_open = !self.sbom_open,
             AboutHit::ExportSbom => self.exported = Some(export_sbom()),
+            AboutHit::ReleaseNotes => {
+                let url = match &self.info {
+                    Some(Ok(i)) if i.newer && i.page.starts_with("https://github.com/") => i.page.clone(),
+                    _ => nlm_core::update::RELEASES_PAGE.to_string(),
+                };
+                self.cmds.push(UiCommand::OpenUrl(url));
+            }
+            AboutHit::ViewLicense => self.license_open = true,
+            AboutHit::CloseLicense => self.license_open = false,
+            AboutHit::FullLicense => self
+                .cmds
+                .push(UiCommand::OpenUrl("https://www.gnu.org/licenses/gpl-3.0.html".into())),
+            AboutHit::Source => self.cmds.push(UiCommand::OpenUrl(format!(
+                "https://github.com/{}",
+                nlm_core::update::REPO
+            ))),
             // A switch is saved right away (Windows settings style).
             AboutHit::Daily => {
                 self.daily = !self.daily;
@@ -171,126 +207,269 @@ impl FormPage for AboutPage {
         let x = panel.x + s(m::CONTENT_LEFT_PAD);
         let cw = (panel.right() - x - s(m::CONTENT_LEFT_PAD)).max(s(300));
         let pad = s(m::CARD_PAD);
+        let gap = s(m::CARD_GAP);
         let on = self.connected && self.saved.is_some();
         let mut v = Vec::new();
-        let mut y = s(m::FIRST_CARD_Y);
-        let card = Rect::new(x, y, cw, s(110));
-        v.push(El::Card(card));
+        let y = s(m::FIRST_CARD_Y);
+
+        // ---- 1. Program updates (doc §7.6): version, the daily switch, state, flat buttons.
+        let ci = begin_card(&mut v, x, y, cw);
+        let version = format!(
+            "NasLanManager {}（{}）",
+            env!("CARGO_PKG_VERSION"),
+            nlm_core::update::arch()
+        );
+        let hy = card_header(
+            &mut v,
+            x,
+            y,
+            cw,
+            tr(l, "程式更新", "Updates"),
+            Some((version, Tone::Secondary)),
+            dpi,
+        );
+        let mut ry = seam(&mut v, x, hy, cw, dpi) + s(4);
+        // The switch row: label left, switch 30 from the right edge (doc §6.1).
         v.push(El::Text(
-            Rect::new(card.x + pad, card.y + s(12), cw - 2 * pad, s(22)),
-            "NasLanManager".into(),
-            Font::CardTitle,
-            Tone::Primary,
-        ));
-        let lines = [
-            format!(
-                "{} {}（{}）",
-                tr(l, "版本", "Version"),
-                env!("CARGO_PKG_VERSION"),
-                nlm_core::update::arch()
-            ),
-            "GPL-3.0-or-later".to_string(),
-        ];
-        for (i, t) in lines.into_iter().enumerate() {
-            v.push(El::Text(
-                Rect::new(card.x + pad, card.y + s(38) + i as i32 * s(22), cw - 2 * pad, s(20)),
-                t,
-                Font::Caption,
-                Tone::Muted,
-            ));
-        }
-        y = card.bottom() + s(m::CARD_GAP);
-        v.push(El::Text(
-            Rect::new(x, y, cw, s(22)),
-            tr(l, "更新", "Updates").into(),
-            Font::BodyStrong,
-            Tone::Primary,
-        ));
-        y += s(30);
-        let cx = x + pad;
-        let signed = nlm_core::update::signing_configured();
-        let mut facts = vec![(
-            format!("{}{}", tr(l, "來源：", "Source: "), nlm_core::update::RELEASES_PAGE),
-            Tone::Secondary,
-        )];
-        // Only a state that matters is shown (no description of the checks).
-        if !signed {
-            facts.push((
-                tr(
-                    l,
-                    "此版本未內建更新簽章金鑰：自動更新停用",
-                    "This build has no update signing key: automatic updates are disabled",
-                )
-                .to_string(),
-                Tone::Caution,
-            ));
-        }
-        // Facts, the daily switch, the buttons, then one line of result.
-        let card = Rect::new(x, y, cw, s(12 + 8 + 44 + 44 + 22 + 14) + facts.len() as i32 * s(22));
-        v.push(El::Card(card));
-        let mut ry = card.y + s(12);
-        for (t, tone) in facts {
-            v.push(El::Text(
-                Rect::new(cx, ry, card.w - 2 * pad, s(20)),
-                t,
-                Font::Caption,
-                tone,
-            ));
-            ry += s(22);
-        }
-        ry += s(8);
-        // Label beside its switch, on the same line (a Label would sit above the row).
-        v.push(El::Text(
-            Rect::new(cx, ry + s(5), s(290), s(22)),
+            Rect::new(x + pad, ry + s(4), cw - 2 * pad - s(80), s(22)),
             tr(l, "每天檢查並通知新版本", "Check daily and notify").into(),
             Font::Body,
             Tone::Primary,
         ));
         v.push(El::Toggle(
-            Rect::new(cx + s(300), ry + s(6), s(40), s(20)),
+            Rect::new(x + cw - s(30) - s(40), ry + s(5), s(40), s(20)),
             AboutHit::Daily,
             self.daily,
             on,
         ));
-        if self.busy {
-            v.push(El::Text(
-                Rect::new(cx + s(360), ry + s(6), s(300), s(20)),
-                tr(l, "儲存中…", "Saving…").into(),
+        ry += s(34);
+        let signed = nlm_core::update::signing_configured();
+        let (text, tone) = self.update_state(signed);
+        if !text.is_empty() {
+            let lines = crate::form::para_lines(ms, &text, Font::Caption, cw - 2 * pad);
+            v.push(El::Para(
+                Rect::new(x + pad, ry, cw - 2 * pad, lines * s(20)),
+                text,
                 Font::Caption,
-                Tone::Caution,
+                tone,
             ));
+            ry += lines * s(20) + s(6);
         }
-        let mut ry = ry + s(44);
-        let check = tr(l, "檢查更新", "Check for updates");
-        let cbw = bw(ms, check, dpi);
-        v.push(El::Button(
-            Rect::new(cx, ry, cbw, s(32)),
-            AboutHit::Check,
-            check.into(),
-            false,
-            on && signed && !self.checking,
-        ));
         let newer = matches!(&self.info, Some(Ok(i)) if i.newer && (i.approved || !i.approval_required));
-        let install = tr(l, "下載、驗證並安裝", "Download, verify and install");
-        v.push(El::Button(
-            Rect::new(cx + cbw + s(8), ry, bw(ms, install, dpi), s(32)),
-            AboutHit::Install,
-            install.into(),
-            true,
-            on && newer && !self.installing,
-        ));
-        ry += s(44);
-        let (text, tone) = if self.busy {
-            (tr(l, "儲存中…", "Saving…").to_string(), Tone::Caution)
-        } else if self.checking {
-            (tr(l, "檢查中…", "Checking…").to_string(), Tone::Caution)
-        } else if self.installing {
+        let mut bx = x + pad - s(10);
+        for (hit, label, enabled) in [
             (
-                tr(l, "下載並驗證簽章中…", "Downloading and verifying signatures…").to_string(),
-                Tone::Caution,
+                AboutHit::Check,
+                tr(l, "立即檢查", "Check now"),
+                on && signed && !self.checking,
+            ),
+            (
+                AboutHit::Install,
+                tr(l, "下載、驗證並安裝", "Download, verify and install"),
+                on && newer && !self.installing,
+            ),
+            (AboutHit::ReleaseNotes, tr(l, "發行說明", "Release notes"), true),
+        ] {
+            let w = flat_w(ms, label, dpi);
+            v.push(El::Subtle(Rect::new(bx, ry, w, s(28)), hit, label.into(), enabled));
+            bx += w + s(4);
+        }
+        let mut y = end_card(&mut v, ci, ry + s(28) + s(10)) + gap;
+
+        // ---- 2. Licence: the title and "View licence" on one line.
+        let ci = begin_card(&mut v, x, y, cw);
+        v.push(El::Text(
+            Rect::new(x + pad, y + s(12), cw / 2, s(22)),
+            tr(l, "授權", "Licence").into(),
+            Font::CardTitle,
+            Tone::Primary,
+        ));
+        v.push(El::Text(
+            Rect::new(x + pad, y + s(36), cw - 2 * pad - s(140), s(20)),
+            "GPL-3.0-or-later".into(),
+            Font::Caption,
+            Tone::Secondary,
+        ));
+        let label = tr(l, "檢視授權", "View licence");
+        let w = flat_w(ms, label, dpi);
+        v.push(El::Subtle(
+            Rect::new(x + cw - pad - w, y + s(16), w, s(28)),
+            AboutHit::ViewLicense,
+            label.into(),
+            true,
+        ));
+        y = end_card(&mut v, ci, y + s(64)) + gap;
+
+        // ---- 3. External components: code that is not ours, each with its role.
+        let ci = begin_card(&mut v, x, y, cw);
+        let hy = card_header(&mut v, x, y, cw, tr(l, "外部元件", "External components"), None, dpi);
+        let mut ry = seam(&mut v, x, hy, cw, dpi) + s(6);
+        let sb = nlm_core::sbom::sbom();
+        let sqlite = sb
+            .resources
+            .iter()
+            .find(|r| r.name.starts_with("SQLite3"))
+            .map(|r| r.license.clone())
+            .unwrap_or_else(|| "MIT".into());
+        let rows: [(bool, String, String); 3] = [
+            (
+                true,
+                format!("SQLite3 Multiple Ciphers · {sqlite}"),
+                tr(
+                    l,
+                    "加密資料庫（編譯進服務）",
+                    "Encrypted database (compiled into the service)",
+                )
+                .into(),
+            ),
+            (
+                true,
+                "WinNUT-Client-RS · MIT".into(),
+                tr(
+                    l,
+                    "UPS（NUT）監控，移植到 nlm-nut",
+                    "UPS (NUT) monitoring, ported into nlm-nut",
+                )
+                .into(),
+            ),
+            (
+                false,
+                "Segoe Fluent Icons / Segoe UI".into(),
+                tr(
+                    l,
+                    "圖示與字型，由 Windows 提供（不隨附）",
+                    "Icons and fonts from Windows (not shipped)",
+                )
+                .into(),
+            ),
+        ];
+        for (shipped, name, role) in rows {
+            v.push(El::Text(
+                Rect::new(x + pad, ry, s(20), s(20)),
+                if shipped { "✔" } else { "○" }.into(),
+                Font::Body,
+                if shipped { Tone::Ok } else { Tone::Secondary },
+            ));
+            v.push(El::Text(
+                Rect::new(x + pad + s(24), ry, cw * 45 / 100, s(20)),
+                name,
+                Font::Body,
+                Tone::Primary,
+            ));
+            v.push(El::Text(
+                Rect::new(
+                    x + pad + s(24) + cw * 45 / 100,
+                    ry,
+                    cw * 55 / 100 - 2 * pad - s(24),
+                    s(20),
+                ),
+                role,
+                Font::Caption,
+                Tone::Secondary,
+            ));
+            ry += s(26);
+        }
+        y = end_card(&mut v, ci, ry + s(6)) + gap;
+
+        // ---- 4. The package list (collapsed by default).
+        let y = self.sbom_card(&mut v, x, y, cw, dpi, ms);
+        (v, y + s(16))
+    }
+
+    fn modal(&self, panel: Rect, dpi: u32, ms: &dyn Measure) -> Option<Vec<El<AboutHit, AboutField>>> {
+        if !self.license_open {
+            return None;
+        }
+        let s = |n| scale(n, dpi);
+        let l = self.lang;
+        let mut v = Vec::new();
+        let (dr, mut y) = begin_dialog(&mut v, panel, s(640), tr(l, "授權", "Licence"), dpi);
+        let (x, w) = (dr.x + s(24), dr.w - s(48));
+        let para = |v: &mut Vec<El<AboutHit, AboutField>>, y: &mut i32, text: String, font: Font, tone: Tone| {
+            let lines = crate::form::para_lines(ms, &text, font, w);
+            let lh = if font == Font::Caption { s(18) } else { s(20) };
+            v.push(El::Para(Rect::new(x, *y, w, lines * lh), text, font, tone));
+            *y += lines * lh + s(10);
+        };
+        para(
+            &mut v,
+            &mut y,
+            format!(
+                "NasLanManager {} — GNU General Public License v3.0 or later (GPL-3.0-or-later)",
+                env!("CARGO_PKG_VERSION")
+            ),
+            Font::BodyStrong,
+            Tone::Primary,
+        );
+        para(
+            &mut v,
+            &mut y,
+            tr(
+                l,
+                "你可以自由使用、研究、修改與散布本程式。散布本程式或修改後的版本時，必須以相同授權提供完整原始碼，並保留版權與授權聲明。本程式不提供任何擔保。完整條款見安裝資料夾的 LICENSE 檔，或按「完整條款」。",
+                "You may use, study, change and share this program. Whoever shares it, changed or not, must offer the complete source under the same licence and keep the copyright and licence notices. There is no warranty. The full terms are in the LICENSE file in the install folder, or open \"Full terms\".",
             )
-        } else if let Some(r) = &self.installed {
-            match r {
+            .into(),
+            Font::Body,
+            Tone::Secondary,
+        );
+        para(
+            &mut v,
+            &mut y,
+            tr(
+                l,
+                "UPS 監控的程式碼移植自 WinNUT-Client-RS，以 MIT 授權保留其聲明：",
+                "The UPS monitoring code is ported from WinNUT-Client-RS and keeps its MIT notice:",
+            )
+            .into(),
+            Font::Body,
+            Tone::Secondary,
+        );
+        for block in WINNUT_MIT.split("\n\n").map(|b| b.replace('\n', " ")) {
+            para(&mut v, &mut y, block.trim().to_string(), Font::Caption, Tone::Secondary);
+        }
+        y += s(6);
+        let mut bx = x - s(10);
+        for (hit, label) in [
+            (AboutHit::FullLicense, tr(l, "完整條款", "Full terms")),
+            (AboutHit::Source, tr(l, "原始碼", "Source code")),
+        ] {
+            let bw = flat_w(ms, label, dpi);
+            v.push(El::Subtle(Rect::new(bx, y, bw, s(28)), hit, label.into(), true));
+            bx += bw + s(4);
+        }
+        let close = tr(l, "關閉", "Close");
+        let cbw = bw(ms, close, dpi).max(s(120));
+        v.push(El::Button(
+            Rect::new(dr.x + dr.w - s(24) - cbw, y, cbw, s(30)),
+            AboutHit::CloseLicense,
+            close.into(),
+            false,
+            true,
+        ));
+        end_dialog(&mut v, panel, y + s(30), dpi);
+        Some(v)
+    }
+}
+
+impl AboutPage {
+    /// One line of update state (doc §7.6: coloured by state); empty when there is nothing to say.
+    fn update_state(&self, signed: bool) -> (String, Tone) {
+        let l = self.lang;
+        if self.busy {
+            return (tr(l, "儲存中…", "Saving…").into(), Tone::Caution);
+        }
+        if self.checking {
+            return (tr(l, "檢查中…", "Checking…").into(), Tone::Caution);
+        }
+        if self.installing {
+            return (
+                tr(l, "下載並驗證簽章中…", "Downloading and verifying signatures…").into(),
+                Tone::Caution,
+            );
+        }
+        if let Some(r) = &self.installed {
+            return match r {
                 Ok(p) => (
                     format!(
                         "{}{p}",
@@ -303,48 +482,48 @@ impl FormPage for AboutPage {
                     Tone::Ok,
                 ),
                 Err(e) => (e.clone(), Tone::Err),
-            }
-        } else if let Some(Err(e)) = &self.result {
-            (e.clone(), Tone::Err)
-        } else {
-            match &self.info {
-                Some(Ok(i)) if i.newer => {
-                    let extra = if i.approval_required && !i.approved {
-                        tr(
-                            l,
-                            "（尚未經維護者核准，不會下載）",
-                            " (not approved by the maintainer: not downloaded)",
-                        )
-                    } else {
-                        ""
-                    };
-                    let date = i.pub_date.get(..10).unwrap_or("");
-                    (
-                        format!("{} {} {date}{extra}", tr(l, "有新版本：", "New version:"), i.latest),
-                        Tone::Ok,
+            };
+        }
+        if let Some(Err(e)) = &self.result {
+            return (e.clone(), Tone::Err);
+        }
+        if !signed {
+            return (
+                tr(
+                    l,
+                    "此版本未內建更新簽章金鑰：自動更新停用",
+                    "This build has no update signing key: automatic updates are disabled",
+                )
+                .into(),
+                Tone::Caution,
+            );
+        }
+        match &self.info {
+            Some(Ok(i)) if i.newer => {
+                let extra = if i.approval_required && !i.approved {
+                    tr(
+                        l,
+                        "（尚未經維護者核准，不會下載）",
+                        " (not approved by the maintainer: not downloaded)",
                     )
-                }
-                Some(Ok(i)) => (
-                    format!("{} {}", tr(l, "已是最新版本", "Up to date:"), i.current),
-                    Tone::Secondary,
-                ),
-                Some(Err(e)) => (e.clone(), Tone::Err),
-                None => (String::new(), Tone::Muted),
+                } else {
+                    ""
+                };
+                let date = i.pub_date.get(..10).unwrap_or("");
+                (
+                    format!("{} {} {date}{extra}", tr(l, "有新版本：", "New version:"), i.latest),
+                    Tone::Ok,
+                )
             }
-        };
-        v.push(El::Text(
-            Rect::new(cx, ry, card.w - 2 * pad, s(20)),
-            text,
-            Font::Caption,
-            tone,
-        ));
-        y = card.bottom() + s(m::CARD_GAP);
-        y = self.sbom_card(&mut v, x, y, cw, dpi, ms);
-        (v, y + s(16))
+            Some(Ok(i)) => (
+                format!("{} {}", tr(l, "已是最新版本", "Up to date:"), i.current),
+                Tone::Secondary,
+            ),
+            Some(Err(e)) => (e.clone(), Tone::Err),
+            None => (String::new(), Tone::Muted),
+        }
     }
-}
 
-impl AboutPage {
     /// The software bill of materials: an expander with every crate (name, version,
     /// license, origin) and the other resources, and a CycloneDX export.
     fn sbom_card(
@@ -394,13 +573,14 @@ impl AboutPage {
             Some((status, Tone::Secondary)),
             dpi,
         );
-        v.push(El::Glyph(
+        v.push(El::Chevron(
             Rect::new(x + cw - pad - s(22), header_mid(y, hy) - s(11), s(22), s(22)),
-            if self.sbom_open { CHEVRON_UP } else { CHEVRON_DOWN },
-            10,
-            Tone::Secondary,
+            "sbom".into(),
+            self.sbom_open,
         ));
-        if !self.sbom_open {
+        fold_begin(v, x, hy, cw, "sbom", self.sbom_open);
+        if !self.form.fold_shown("sbom", self.sbom_open) {
+            fold_end(v, hy);
             return end_card(v, ci, hy) + s(m::CARD_GAP);
         }
         let mut ry = seam(v, x, hy, cw, dpi) + s(10);
@@ -515,7 +695,8 @@ impl AboutPage {
             );
             ry += s(22);
         }
-        end_card(v, ci, ry + s(10)) + s(m::CARD_GAP)
+        let bottom = fold_end(v, ry + s(10));
+        end_card(v, ci, bottom) + s(m::CARD_GAP)
     }
 }
 
@@ -544,6 +725,63 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    fn texts(els: &[El<AboutHit, AboutField>]) -> Vec<String> {
+        els.iter()
+            .filter_map(|e| match e {
+                El::Text(_, t, ..) | El::Para(_, t, ..) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Doc §7.6: the update card, the licence card with "View licence", the external
+    /// components and the package list (collapsed); flat buttons, no full-width buttons.
+    #[test]
+    fn cards_follow_the_about_layout() {
+        use nlm_fluent::frame::ApproxMeasure;
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(220, 0, 920, 700);
+        let mut p = AboutPage::new(Lang::Zh);
+        p.connected = true;
+        p.apply(UiEvent::Updates(UpdateConfig { daily: true }));
+        let (els, _) = p.build(panel, 96, &m);
+        let t = texts(&els);
+        for want in [
+            "程式更新",
+            "授權",
+            "外部元件",
+            "軟體物料清單（SBOM）",
+            "GPL-3.0-or-later",
+        ] {
+            assert!(t.iter().any(|x| x.contains(want)), "{want} missing: {t:?}");
+        }
+        assert!(t.iter().any(|x| x.contains("SQLite3 Multiple Ciphers")));
+        assert!(t.iter().any(|x| x.contains("WinNUT-Client-RS")));
+        for h in [AboutHit::Check, AboutHit::ReleaseNotes, AboutHit::ViewLicense] {
+            assert!(
+                els.iter().any(|e| matches!(e, El::Subtle(_, x, ..) if *x == h)),
+                "{h:?} is a flat button"
+            );
+        }
+        assert!(!els.iter().any(|e| matches!(e, El::Button(..))), "no standard buttons");
+        p.click(AboutHit::ReleaseNotes);
+        assert!(matches!(p.cmds.last(), Some(UiCommand::OpenUrl(u)) if u.starts_with("https://github.com/")));
+        // The licence dialog: the GPL terms in short and the MIT notice of the UPS code.
+        assert!(p.modal(panel, 96, &m).is_none());
+        p.click(AboutHit::ViewLicense);
+        let dlg = p.modal(panel, 96, &m).expect("licence dialog");
+        let t = texts(&dlg).join("\n");
+        assert!(
+            t.contains("GNU General Public License") && t.contains("MIT License"),
+            "{t}"
+        );
+        assert!(t.contains("tatsuyakari1203"), "the MIT copyright lines are shown");
+        p.click(AboutHit::FullLicense);
+        assert!(matches!(p.cmds.last(), Some(UiCommand::OpenUrl(u)) if u.contains("gnu.org/licenses/gpl-3.0")));
+        p.click(AboutHit::CloseLicense);
+        assert!(p.modal(panel, 96, &m).is_none());
+    }
+
     #[test]
     fn check_and_install_flow() {
         let mut p = AboutPage::new(Lang::Zh);
@@ -564,7 +802,7 @@ mod tests {
         let (els, _) = p.build(Rect::new(195, 0, 945, 700), 96, &m);
         assert!(els
             .iter()
-            .any(|e| matches!(e, El::Button(_, AboutHit::Install, _, _, true))));
+            .any(|e| matches!(e, El::Subtle(_, AboutHit::Install, _, true))));
         p.click(AboutHit::Install);
         assert_eq!(p.cmds.last(), Some(&UiCommand::InstallUpdate));
         // Not approved: no install button.
@@ -576,7 +814,7 @@ mod tests {
         let (els, _) = p.build(Rect::new(195, 0, 945, 700), 96, &m);
         assert!(els
             .iter()
-            .any(|e| matches!(e, El::Button(_, AboutHit::Install, _, _, false))));
+            .any(|e| matches!(e, El::Subtle(_, AboutHit::Install, _, false))));
         p.click(AboutHit::Daily);
         assert!(matches!(p.cmds.last(), Some(UiCommand::ApplyConfig(_))));
     }

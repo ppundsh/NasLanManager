@@ -503,7 +503,6 @@ impl NetworkPage {
         let cfg = &view.config;
         let on = self.connected && !self.busy && self.editing.is_none();
         let edit = tr(l, "編輯", "Edit");
-        let ew = bw(ms, edit, dpi);
 
         // ---- state: DHCP, adapter, leases, warnings
         let ci = begin_card(&mut v, x, y, cw);
@@ -572,7 +571,7 @@ impl NetworkPage {
         }
         if !rows.is_empty() {
             by = seam(&mut v, x, hy, cw, dpi);
-            by = value_rows(&mut v, x, by, cw, &rows, dpi) + s(6);
+            by = value_rows(&mut v, x, by, cw, &rows, dpi, ms) + s(6);
         }
         y = end_card(&mut v, ci, by) + gap;
 
@@ -595,21 +594,19 @@ impl NetworkPage {
             let mut by = hy;
             if !rows.is_empty() {
                 by = seam(v, x, hy, cw, dpi);
-                let ry = value_rows(v, x, by, cw, rows, dpi);
-                v.push(El::Button(
-                    Rect::new(x + cw - pad - ew, by + s(8), ew, s(30)),
+                let ry = value_rows(v, x, by, cw, rows, dpi, ms);
+                v.push(El::Subtle(
+                    crate::form::row_end_rect(x + cw, by + s(8) + s(15), edit, dpi, ms),
                     NetHit::Edit(dlg),
                     edit.into(),
-                    false,
                     on,
                 ));
                 by = ry + s(6);
             } else {
-                v.push(El::Button(
-                    Rect::new(x + cw - pad - ew, header_mid(y, hy) - s(15), ew, s(30)),
+                v.push(El::Subtle(
+                    crate::form::row_end_rect(x + cw, header_mid(y, hy) - s(15) + s(15), edit, dpi, ms),
                     NetHit::Edit(dlg),
                     edit.into(),
-                    false,
                     on,
                 ));
             }
@@ -907,12 +904,10 @@ impl NetworkPage {
                         Tone::Secondary,
                     ));
                     let rm = tr(l, "移除", "Remove");
-                    let w = bw(ms, rm, dpi);
-                    v.push(El::Button(
-                        Rect::new(x + cw - pad - w, y, w, s(30)),
+                    v.push(El::Subtle(
+                        crate::form::row_end_rect(x + cw, y + s(15), rm, dpi, ms),
                         NetHit::RemoveReservation(i),
                         rm.into(),
-                        false,
                         on,
                     ));
                     y += s(40);
@@ -942,11 +937,10 @@ impl NetworkPage {
                             Font::Body,
                             Tone::Primary,
                         ));
-                        v.push(El::Button(
-                            Rect::new(x + cw - pad - w, y, w, s(30)),
+                        v.push(El::Subtle(
+                            crate::form::row_end_rect(x + cw, y + s(15), add, dpi, ms),
                             NetHit::AddNeighbor(i),
                             add.into(),
-                            false,
                             on,
                         ));
                         y += s(40);
@@ -969,14 +963,17 @@ impl NetworkPage {
         }
         let save = tr(l, "儲存並套用", "Save and apply");
         let cancel = tr(l, "取消", "Cancel");
-        // Save and Cancel centred under the content (doc §10).
-        let cwid = bw(ms, cancel, dpi).max(s(100));
-        let sw = nlm_fluent::widgets::admin_button_width(save, dpi, ms).max(s(100));
-        let bx = x + (cw - sw - s(8) - cwid) / 2;
-        let sr = Rect::new(bx, y + s(8), sw, s(32));
-        let cr = Rect::new(sr.right() + s(8), y + s(8), cwid, s(32));
-        v.push(El::Admin(sr, NetHit::Save, save.into(), on));
-        v.push(El::Button(cr, NetHit::Cancel, cancel.into(), false, !self.busy));
+        // Save (primary, shield) and Cancel, centred under the content (Tor ui-design §6.5).
+        let (sr, _) = crate::form::dialog_buttons(
+            &mut v,
+            x,
+            y + s(8),
+            cw,
+            (NetHit::Save, save, true, on),
+            (NetHit::Cancel, cancel, !self.busy),
+            dpi,
+            ms,
+        );
         let (text, tone) = if self.busy {
             (tr(l, "套用中…", "Applying…").to_string(), Tone::Caution)
         } else if let Some(Err(e)) = &self.result {
@@ -1148,7 +1145,7 @@ mod tests {
         let (els, _) = p.build(panel, 96, &m);
         assert!(els
             .iter()
-            .any(|e| matches!(e, El::Button(_, NetHit::Edit(NetDlg::Mode), _, _, true))));
+            .any(|e| matches!(e, El::Subtle(_, NetHit::Edit(NetDlg::Mode), _, true))));
         // Mode: managed + internet needs an adapter first.
         p.click(NetHit::Edit(NetDlg::Mode));
         p.click(NetHit::Mode(NetworkMode::ManagedWithNat));

@@ -1,8 +1,8 @@
 //! Messages between the control center (UI thread) and the service link (tokio thread).
 
 use nlm_core::config::{
-    AppConfig, NetworkConfig, NetworkMode, Reservation, RetentionPolicy, SenderAccess, SmtpConfig, SnmpConfig,
-    SyslogConfig, TlsSettings, WebhookConfig,
+    AppConfig, NetworkConfig, NetworkMode, NtpConfig, Reservation, RetentionPolicy, SenderAccess, SmtpConfig,
+    SnmpConfig, SyslogConfig, TlsSettings, WebhookConfig,
 };
 use nlm_core::net::{DhcpStatus, NetworkReport};
 use nlm_core::netplan::Journal;
@@ -69,6 +69,8 @@ pub enum UiCommand {
     UpsCommands,
     /// Runs `nlm-cli ups run <cmd>` elevated (UAC).
     UpsRun(String),
+    /// Forget the runtime learned from discharges (elevated, through UAC).
+    ResetUpsCalibration,
     CancelShutdown,
     /// NAS configuration and state.
     LoadNas,
@@ -98,6 +100,7 @@ pub enum ConfigChange {
         syslog: SyslogConfig,
         snmp: SnmpConfig,
         webhook: WebhookConfig,
+        ntp: NtpConfig,
         senders: SenderAccess,
         tls: TlsSettings,
         secrets: Secrets,
@@ -172,10 +175,12 @@ impl ConfigChange {
                 syslog,
                 snmp,
                 webhook,
+                ntp,
                 senders,
                 tls,
                 secrets,
             } => {
+                cfg.ntp = ntp;
                 cfg.smtp = smtp;
                 cfg.syslog = syslog;
                 cfg.snmp = snmp;
@@ -230,6 +235,7 @@ pub struct ReceiversView {
     pub syslog: SyslogConfig,
     pub snmp: SnmpConfig,
     pub webhook: WebhookConfig,
+    pub ntp: NtpConfig,
     pub senders: SenderAccess,
     pub tls: TlsSettings,
     /// The fixed addresses of the DHCP settings (the default allowed senders).
@@ -241,6 +247,7 @@ pub struct ReceiversView {
     pub syslog_status: SyslogStatus,
     pub snmp_status: SyslogStatus,
     pub webhook_status: SyslogStatus,
+    pub ntp_status: SyslogStatus,
 }
 
 /// What the forwarding page shows.
@@ -292,6 +299,7 @@ pub enum UiEvent {
     SyslogStatus(SyslogStatus),
     SnmpStatus(SyslogStatus),
     WebhookStatus(SyslogStatus),
+    NtpStatus(SyslogStatus),
     /// Result of RenewCertificate: the new fingerprint, or why it failed / was cancelled.
     CertificateRenewed(Result<String, String>),
     /// The DHCP server's state changed (pushed by the service).
@@ -312,6 +320,8 @@ pub enum UiEvent {
     UpsNames(Result<Vec<String>, String>),
     UpsCommands(Result<Vec<String>, String>),
     UpsRan(Result<(), String>),
+    /// Result of [`UiCommand::ResetUpsCalibration`].
+    UpsCalibrationReset(Result<Vec<String>, String>),
     Nas(Box<NasView>),
     NasStatus(Box<nlm_core::nas::NasStatus>),
     NasTested(Result<Box<nlm_core::nas::NasStatus>, String>),

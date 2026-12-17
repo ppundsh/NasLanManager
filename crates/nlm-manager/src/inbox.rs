@@ -43,6 +43,8 @@ impl Filter {
     pub fn query(self) -> Query {
         let mut q = Query {
             limit: 300,
+            // Unread first in the inbox (the archive keeps plain time order).
+            unread_first: self != Filter::Archived,
             ..Default::default()
         };
         match self {
@@ -126,6 +128,8 @@ pub enum Menu {
     Bulk,
     /// Confirmation of the bulk delete (opens in place of the Bulk menu).
     ConfirmDelete,
+    /// The detail pane's actions that did not fit (the ⋯ button, Tor ui-design §6.5).
+    More,
 }
 
 /// Items of the bulk menu.
@@ -135,6 +139,23 @@ enum Bulk {
     Archive,
     Delete,
 }
+
+impl Bulk {
+    /// The item's icon in the popup menu (Segoe Fluent Icons).
+    fn glyph(self) -> char {
+        match self {
+            Bulk::ReadAll => '\u{E8C3}',
+            Bulk::Archive => '\u{E7B8}',
+            Bulk::Delete => '\u{E74D}',
+        }
+    }
+}
+
+/// The bulk menu button's icon (Segoe Fluent Icons "MultiSelect").
+const GLYPH_BULK: char = '\u{E762}';
+const GLYPH_CANCEL: char = '\u{E711}';
+/// The ⋯ button (Segoe Fluent Icons "More").
+const GLYPH_MORE: char = '\u{E712}';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -177,6 +198,8 @@ struct Layout {
     list: Rect,
     detail: Rect,
     actions: Vec<(Action, Rect)>,
+    /// The ⋯ button when some actions do not fit; they open in its popup menu.
+    more: Option<Rect>,
     row_h: i32,
     /// Rows: the list inside its border and padding (scrollbar gutter excluded).
     rows: Rect,
@@ -189,11 +212,23 @@ pub struct InboxPage {
     items: Vec<Notification>,
     loaded: bool,
     selected: Option<i64>,
+    /// Opened here while unread (so read now): listed in their place, also under "Unread",
+    /// until the list is refreshed or the folder or filters change.
+    kept: Vec<Notification>,
     scroll: i32,
     source: SourceFilter,
     level: Option<Severity>,
     search: TextInput,
     search_focus: bool,
+    /// Where the search box is: in the title bar (Tor ui-design §6.7, §7.1), so above y = 0;
+    /// set by the control center from the window size, `None` while there is no room.
+    pub title_search: Option<Rect>,
+    /// The menu buttons' morphing chevrons (Tor ui-design §5.4).
+    chevrons: widgets::Chevrons,
+    /// Hover fades of the menu button (Tor ui-design §5.2).
+    hovers: widgets::Hovers,
+    /// The actions behind the ⋯ button while its menu is open.
+    overflow: Vec<Action>,
     menu: Option<(Menu, Flyout)>,
     /// The bulk delete was chosen: the control center opens its confirmation next.
     pub confirm_pending: bool,
@@ -287,11 +322,21 @@ impl InboxPage {
             items: Vec::new(),
             loaded: false,
             selected: None,
+            kept: Vec::new(),
             scroll: 0,
             source: SourceFilter::All,
             level: None,
-            search: TextInput::new("", 80, ti::any_char),
+            search: {
+                let mut s = TextInput::new("", 80, ti::any_char);
+                // The notification center's search box (Tor ui-design §6.7).
+                s.search = true;
+                s
+            },
             search_focus: false,
+            title_search: None,
+            chevrons: widgets::Chevrons::default(),
+            hovers: widgets::Hovers::default(),
+            overflow: Vec::new(),
             menu: None,
             confirm_pending: false,
             grab: None,
@@ -343,6 +388,7 @@ impl InboxPage {
 
     fn reload(&mut self) {
         self.selected = None;
+        self.kept.clear();
         self.scroll = 0;
         self.loaded = false;
         self.commands.push(UiCommand::Load(self.query()));
@@ -419,6 +465,52 @@ impl InboxPage {
         self.blur();
         let lay = self.layout(panel, dpi, measure);
         let l = self.lang;
+        let bounds = Rect::new(panel.x, 0, panel.w, panel.h);
+        // Actions open a popup menu under the menu button (Tor ui-design §6.4); "cancel" is
+        // the first item, nearest the button, so a double click does not delete.
+        let icons = |v: Vec<(char, String)>| v.into_iter().map(|(g, t)| (Some(g), t)).collect::<Vec<_>>();
+        match which {
+            Menu::Bulk => {
+                let items = self
+                    .bulk_items()
+                    .into_iter()
+                    .map(|(b, t)| (b.glyph(), t))
+                    .collect::<Vec<_>>();
+                let sep = items.len() - 1;
+                let fl = Flyout::popup(lay.read_all, icons(items), vec![sep], bounds, dpi, measure, now);
+                self.menu = Some((which, fl));
+                return;
+            }
+            Menu::ConfirmDelete => {
+                let items = vec![
+                    (GLYPH_CANCEL, tr(l, "取消", "Cancel").to_string()),
+                    (
+                        Bulk::Delete.glyph(),
+                        match l {
+                            Lang::Zh => format!("確認刪除（{}，釘選的保留）", self.result_count()),
+                            Lang::En => format!("Delete {} (pinned ones stay)", self.result_count()),
+                            Lang::Ja => format!("削除する（{}、ピン留めは残す）", self.result_count()),
+                        },
+                    ),
+                ];
+                let fl = Flyout::popup(lay.read_all, icons(items), vec![1], bounds, dpi, measure, now);
+                self.menu = Some((which, fl));
+                return;
+            }
+            Menu::More => {
+                let Some(anchor) = lay.more else { return };
+                self.overflow = ACTIONS[lay.actions.len()..].to_vec();
+                let items = self
+                    .overflow
+                    .iter()
+                    .map(|a| (None, self.action_label(*a).to_string()))
+                    .collect();
+                let fl = Flyout::popup(anchor, items, Vec::new(), bounds, dpi, measure, now);
+                self.menu = Some((which, fl));
+                return;
+            }
+            Menu::Source | Menu::Level => {}
+        }
         let (anchor, items, selected): (Rect, Vec<String>, usize) = match which {
             Menu::Source => (
                 lay.source_btn,
@@ -430,22 +522,8 @@ impl InboxPage {
                 LEVEL_FILTERS.iter().map(|v| level_label(l, *v).to_string()).collect(),
                 LEVEL_FILTERS.iter().position(|v| *v == self.level).unwrap_or(0),
             ),
-            Menu::Bulk => (lay.read_all, self.bulk_items().into_iter().map(|b| b.1).collect(), 0),
-            // "Cancel" sits over the button, so a double click does not delete.
-            Menu::ConfirmDelete => (
-                lay.read_all,
-                vec![
-                    match l {
-                        Lang::Zh => format!("確認刪除（{}，釘選的保留）", self.result_count()),
-                        Lang::En => format!("Delete {} (pinned ones stay)", self.result_count()),
-                        Lang::Ja => format!("削除する（{}、ピン留めは残す）", self.result_count()),
-                    },
-                    tr(l, "取消", "Cancel").to_string(),
-                ],
-                1,
-            ),
+            Menu::Bulk | Menu::ConfirmDelete | Menu::More => return,
         };
-        let bounds = Rect::new(panel.x, 0, panel.w, panel.h);
         self.menu = Some((which, Flyout::open(anchor, items, selected, bounds, dpi, measure, now)));
     }
 
@@ -464,10 +542,36 @@ impl InboxPage {
 
     pub fn animating(&self, now: std::time::Instant) -> bool {
         self.menu.as_ref().is_some_and(|(_, f)| f.animating(now))
+            || self.chevrons.animating(now)
+            || self.hovers.animating(now)
     }
 
     /// The open menu, over everything else on the page.
     /// The name of the folder button under the pointer (drawn above the list).
+    /// The search box in the title bar (Tor ui-design §6.7): drawn outside the page's clip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_title_search(
+        &mut self,
+        f: &mut Frame,
+        dpi: u32,
+        t: &Theme,
+        measure: &dyn Measure,
+        hover: Option<InboxHit>,
+    ) {
+        let Some(r) = self.title_search else { return };
+        self.search.paint(
+            f,
+            r,
+            self.search_focus,
+            hover == Some(InboxHit::Search),
+            false,
+            tr(self.lang, "搜尋通知", "Search notifications"),
+            t,
+            dpi,
+            measure,
+        );
+    }
+
     pub fn paint_tip(
         &self,
         f: &mut Frame,
@@ -537,8 +641,28 @@ impl InboxPage {
         reply
     }
 
-    /// New list from the service (for the current filter).
-    pub fn set_data(&mut self, items: Vec<Notification>) {
+    /// Remembers a notification opened (or marked read) here, see [`Self::kept`].
+    fn keep(&mut self, n: Notification) {
+        if self.filter != Filter::Archived {
+            self.kept.retain(|k| k.id != n.id);
+            self.kept.push(n);
+        }
+    }
+
+    /// New list from the service (for the current filter). Notifications opened here keep
+    /// their place: still listed under "Unread", still among the unread ones in the inbox.
+    pub fn set_data(&mut self, mut items: Vec<Notification>) {
+        if self.filter != Filter::Archived {
+            // Unread again (marked so here or elsewhere): nothing to keep.
+            self.kept.retain(|k| !items.iter().any(|n| n.id == k.id && !n.read));
+            for k in &self.kept {
+                if !items.iter().any(|n| n.id == k.id) {
+                    items.push(k.clone());
+                }
+            }
+            let kept: std::collections::HashSet<i64> = self.kept.iter().map(|k| k.id).collect();
+            items.sort_by_key(|n| (n.read && !kept.contains(&n.id), std::cmp::Reverse(n.id)));
+        }
         self.items = items;
         self.loaded = true;
         if self.selected.is_some_and(|id| !self.items.iter().any(|n| n.id == id)) {
@@ -566,17 +690,24 @@ impl InboxPage {
         }
         let refresh_w = measure.text_width(tr(self.lang, "重新整理", "Refresh"), Font::Body) + s(24);
         let refresh = Rect::new(x + cw - refresh_w, bar_y, refresh_w, bar_h);
-        let ra_w = flyout::trigger_width(tr(self.lang, "批次動作", "Bulk actions"), dpi, measure);
-        let read_all = Rect::new(refresh.x - s(9) - ra_w, bar_y, ra_w, bar_h);
+        // A menu button (Tor ui-design §6.5): 28 high, centred on the bar.
+        let ra_w = widgets::menu_button_width(tr(self.lang, "批次動作", "Bulk actions"), dpi, measure);
+        let read_all = Rect::new(
+            refresh.x - s(9) - ra_w,
+            bar_y + (bar_h - s(m::FLAT_BUTTON_H)) / 2,
+            ra_w,
+            s(m::FLAT_BUTTON_H),
+        );
 
         // Right side: source and level menus, a divider, then the actions (§9.1).
+        // Drop-down triggers are 28 high (Tor ui-design §6.3), centred on the bar.
+        let ty = bar_y + (bar_h - s(28)) / 2;
         let lw = flyout::trigger_width(level_label(self.lang, self.level), dpi, measure);
-        let level_btn = Rect::new(read_all.x - s(9) - lw, bar_y, lw, bar_h);
+        let level_btn = Rect::new(read_all.x - s(9) - lw, ty, lw, s(28));
         let sw = flyout::trigger_width(self.source.label(self.lang), dpi, measure);
-        let source_btn = Rect::new(level_btn.x - s(4) - sw, bar_y, sw, bar_h);
-        // Search fills what is left after the folder segments.
-        let sx = fx + s(8);
-        let search = Rect::new(sx, bar_y, (source_btn.x - s(12) - sx).clamp(s(80), s(260)), bar_h);
+        let source_btn = Rect::new(level_btn.x - s(4) - sw, ty, sw, s(28));
+        // The search box is in the title bar (Tor ui-design §7.1); none while it has no room.
+        let search = self.title_search.unwrap_or_default();
         let top = bar_y + bar_h + s(m::CARD_GAP);
         let bottom = panel.bottom() - s(m::CONTENT_LEFT_PAD);
         let h = (bottom - top).max(s(120));
@@ -593,14 +724,22 @@ impl InboxPage {
         let mut actions = Vec::new();
         let mut ax = detail.x + pad;
         let ay = detail.y + s(104);
-        for a in ACTIONS {
+        // What does not fit goes behind a ⋯ button (28 × 26, Tor ui-design §6.5).
+        let more_w = s(28);
+        for (k, a) in ACTIONS.into_iter().enumerate() {
             let w = measure.text_width(self.action_label(a), Font::Body) + s(24);
-            if ax + w > detail.right() - pad {
+            let end = if k + 1 < ACTIONS.len() {
+                detail.right() - pad - more_w - s(8)
+            } else {
+                detail.right() - pad
+            };
+            if ax + w > end {
                 break;
             }
             actions.push((a, Rect::new(ax, ay, w, s(30))));
             ax += w + s(8);
         }
+        let more = (actions.len() < ACTIONS.len()).then(|| Rect::new(ax, ay + s(2), more_w, s(26)));
         let row_h = s(62);
         let inner = list.inflate(-1);
         let vpad = s(4);
@@ -628,6 +767,7 @@ impl InboxPage {
             list,
             detail,
             actions,
+            more,
             row_h,
             rows,
             bar,
@@ -685,6 +825,9 @@ impl InboxPage {
             if let Some((a, _)) = lay.actions.iter().find(|(_, r)| r.contains(x, y)) {
                 return Some(InboxHit::Action(*a));
             }
+            if lay.more.is_some_and(|r| r.contains(x, y)) {
+                return Some(InboxHit::MenuButton(Menu::More));
+            }
         }
         if lay.rows.contains(x, y) {
             let idx = (y - lay.rows.y + self.scroll) / lay.row_h;
@@ -732,8 +875,13 @@ impl InboxPage {
                             Some(Bulk::Delete) => self.confirm_pending = true,
                             None => {}
                         },
+                        Menu::More => {
+                            if let Some(a) = self.overflow.get(i).copied() {
+                                self.click(InboxHit::Action(a));
+                            }
+                        }
                         Menu::ConfirmDelete => {
-                            if i == 0 {
+                            if i == 1 {
                                 self.commands.push(UiCommand::DeleteMatching(self.query()));
                                 self.selected = None;
                             }
@@ -743,13 +891,18 @@ impl InboxPage {
             }
             InboxHit::Filter(_) | InboxHit::MenuButton(_) | InboxHit::List | InboxHit::Search | InboxHit::Scrollbar => {
             }
-            InboxHit::Refresh => self.commands.push(UiCommand::Load(self.query())),
+            InboxHit::Refresh => {
+                self.kept.clear();
+                self.commands.push(UiCommand::Load(self.query()));
+            }
             InboxHit::Row(id) => {
                 self.selected = Some(id);
                 // Opening an unread notification marks it read, like a mail client.
                 if let Some(n) = self.items.iter_mut().find(|n| n.id == id) {
                     if !n.read {
                         n.read = true;
+                        let opened = n.clone();
+                        self.keep(opened);
                         self.commands.push(UiCommand::SetRead(vec![id], true));
                     }
                 }
@@ -757,6 +910,14 @@ impl InboxPage {
             InboxHit::Action(a) => {
                 let Some(n) = self.selected_item().cloned() else { return };
                 let ids = vec![n.id];
+                match a {
+                    Action::ToggleRead if !n.read => self.keep(Notification {
+                        read: true,
+                        ..n.clone()
+                    }),
+                    Action::ToggleRead | Action::Delete | Action::ToggleArchive => self.kept.retain(|k| k.id != n.id),
+                    Action::TogglePin => {}
+                }
                 self.commands.push(match a {
                     Action::ToggleRead => UiCommand::SetRead(ids, !n.read),
                     Action::TogglePin => UiCommand::SetPinned(ids, !n.pinned),
@@ -796,6 +957,13 @@ impl InboxPage {
         let l = self.lang;
         let lay = self.layout(panel, dpi, measure);
         self.clamp_scroll(&lay);
+        let now = std::time::Instant::now();
+        let bulk_open = matches!(self.menu, Some((Menu::Bulk | Menu::ConfirmDelete, _)));
+        let menu_is = |m: Menu| matches!(self.menu, Some((x, _)) if x == m);
+        let (source_open, level_open) = (menu_is(Menu::Source), menu_is(Menu::Level));
+        let chevron_bulk = self.chevrons.progress("bulk", bulk_open, now);
+        let chevron_source = self.chevrons.progress("source", source_open, now);
+        let chevron_level = self.chevrons.progress("level", level_open, now);
         let s = |v| scale(v, dpi);
         let state = |h: InboxHit| {
             if pressed == Some(h) {
@@ -812,8 +980,7 @@ impl InboxPage {
             let st = state(InboxHit::Filter(*fl));
             if *fl == self.filter {
                 // Selected: a light fill, accent glyph and a short accent bar underneath.
-                let a = if st == Interaction::Pressed { 0.55 } else { 1.0 };
-                f.round_rect(*r, s(4) as f32, t.btn_hover_bg, a, None);
+                f.round_rect(*r, s(4) as f32, t.btn_hover_bg, 1.0, None);
                 f.glyph(*r, fl.glyph(), 14, t.accent.base);
                 let bw = s(16);
                 f.round_rect(
@@ -823,16 +990,27 @@ impl InboxPage {
                     1.0,
                     None,
                 );
+                if st == Interaction::Pressed {
+                    widgets::press_overlay(f, *r, t, dpi);
+                }
             } else {
                 widgets::icon_button(f, *r, fl.glyph(), st, t, dpi);
             }
         }
-        flyout::trigger(
+        let bulk_state = state(InboxHit::MenuButton(Menu::Bulk));
+        let bulk_hover = self.hovers.amount(
+            "bulk",
+            bulk_open || matches!(bulk_state, Interaction::Hover | Interaction::Pressed),
+            now,
+        );
+        widgets::menu_button_with(
             f,
             lay.read_all,
+            GLYPH_BULK,
             tr(l, "批次動作", "Bulk actions"),
-            state(InboxHit::MenuButton(Menu::Bulk)),
-            matches!(self.menu, Some((Menu::Bulk | Menu::ConfirmDelete, _))),
+            bulk_state,
+            bulk_hover,
+            chevron_bulk,
             t,
             dpi,
         );
@@ -852,18 +1030,6 @@ impl InboxPage {
         );
 
         // Second bar.
-        let ph = tr(l, "搜尋標題與內容", "Search title and text");
-        self.search.paint(
-            f,
-            lay.search,
-            self.search_focus,
-            hover == Some(InboxHit::Search),
-            false,
-            ph,
-            t,
-            dpi,
-            measure,
-        );
         let open = |m: Menu| matches!(self.menu, Some((x, _)) if x == m);
         flyout::trigger(
             f,
@@ -871,6 +1037,7 @@ impl InboxPage {
             self.source.label(l),
             state(InboxHit::MenuButton(Menu::Source)),
             open(Menu::Source),
+            chevron_source,
             t,
             dpi,
         );
@@ -880,6 +1047,7 @@ impl InboxPage {
             level_label(l, self.level),
             state(InboxHit::MenuButton(Menu::Level)),
             open(Menu::Level),
+            chevron_level,
             t,
             dpi,
         );
@@ -969,6 +1137,9 @@ impl InboxPage {
                 t.text_muted,
                 Align::Left,
             );
+            if pressed == Some(InboxHit::Row(n.id)) {
+                widgets::press_overlay(f, row, t, dpi);
+            }
             if i + 1 < self.items.len() {
                 f.rect(
                     Rect::new(row.x + pad, row.bottom() - 1, row.w - 2 * pad, 1),
@@ -1034,6 +1205,9 @@ impl InboxPage {
             t.text_muted,
             Align::Left,
         );
+        if let Some(r) = lay.more {
+            widgets::icon_button(f, r, GLYPH_MORE, state(InboxHit::MenuButton(Menu::More)), t, dpi);
+        }
         for (a, r) in &lay.actions {
             let primary = false;
             widgets::button(
@@ -1111,20 +1285,76 @@ mod tests {
             p.commands.pop(),
             Some(UiCommand::ArchiveMatching(q)) if q.min_severity == Some(Severity::Warning)
         ));
-        // Delete asks first; "cancel" (over the button) does nothing.
+        // Delete asks first; "cancel" (the first item, nearest the button) does nothing.
         p.toggle_menu(Menu::Bulk, PANEL, 96, &m, now);
         p.click(InboxHit::MenuItem(2));
         assert!(p.confirm_pending && p.commands.is_empty());
         p.confirm_pending = false;
         p.toggle_menu(Menu::ConfirmDelete, PANEL, 96, &m, now);
-        p.click(InboxHit::MenuItem(1));
+        p.click(InboxHit::MenuItem(0));
         assert!(p.commands.is_empty());
         p.toggle_menu(Menu::ConfirmDelete, PANEL, 96, &m, now);
-        p.click(InboxHit::MenuItem(0));
+        p.click(InboxHit::MenuItem(1));
         assert!(matches!(p.commands.pop(), Some(UiCommand::DeleteMatching(_))));
         // In the archive there is nothing to archive.
         p.filter = Filter::Archived;
         assert_eq!(p.bulk_items().len(), 2);
+    }
+
+    /// Tor ui-design §6.4–6.5: 批次動作 is a menu button (28 high) whose actions open in a
+    /// popup menu 4 px below it, left-aligned, not a drop-down over the button.
+    #[test]
+    fn bulk_actions_are_a_popup_menu() {
+        let m = ApproxMeasure { dpi: 96 };
+        let mut p = InboxPage::new(Lang::Zh, 0);
+        let now = std::time::Instant::now();
+        let b = p.layout(PANEL, 96, &m).read_all;
+        assert_eq!(b.h, 28);
+        assert_eq!(b.w, widgets::menu_button_width("批次動作", 96, &m));
+        for which in [Menu::Bulk, Menu::ConfirmDelete] {
+            p.menu = None;
+            p.toggle_menu(which, PANEL, 96, &m, now);
+            let Some((_, fl)) = &p.menu else { panic!() };
+            // Left-aligned with the button unless that would leave the window (8 px margin).
+            let x = b.x.min(PANEL.right() - 8 - fl.rect().w);
+            assert_eq!((fl.rect().x, fl.rect().y), (x, b.bottom() + 4), "{which:?}");
+            assert!(fl.rect().w >= 140);
+            assert_eq!(fl.selected, usize::MAX, "nothing is selected in an action menu");
+        }
+        // The value filters stay drop-downs: the selected row lies over the button.
+        p.menu = None;
+        p.toggle_menu(Menu::Level, PANEL, 96, &m, now);
+        let Some((_, fl)) = &p.menu else { panic!() };
+        let lb = p.layout(PANEL, 96, &m).level_btn;
+        assert!(fl.rect().y < lb.y);
+    }
+
+    /// Tor ui-design §6.5: detail actions that do not fit go behind a ⋯ button (28 × 26)
+    /// whose popup menu runs them; nothing is dropped.
+    #[test]
+    fn overflowing_actions_go_behind_more() {
+        let m = ApproxMeasure { dpi: 96 };
+        let now = std::time::Instant::now();
+        let mut p = InboxPage::new(Lang::Zh, 0);
+        p.items = vec![n(7, false)];
+        p.selected = Some(7);
+        let narrow = Rect::new(195, 0, 560, 860);
+        let lay = p.layout(narrow, 96, &m);
+        let more = lay.more.expect("not everything fits");
+        assert_eq!((more.w, more.h), (28, 26));
+        assert!(lay.actions.len() < ACTIONS.len());
+        assert_eq!(
+            p.hit(more.x + 3, more.y + 3, narrow, 96, &m),
+            Some(InboxHit::MenuButton(Menu::More))
+        );
+        p.toggle_menu(Menu::More, narrow, 96, &m, now);
+        assert_eq!(p.overflow, ACTIONS[lay.actions.len()..].to_vec());
+        p.commands.clear();
+        let last = p.overflow.len() - 1;
+        p.click(InboxHit::MenuItem(last));
+        assert!(matches!(p.commands.last(), Some(UiCommand::Delete(ids)) if ids == &vec![7]));
+        // Wide: no ⋯ at all.
+        assert!(p.layout(PANEL, 96, &m).more.is_none());
     }
 
     #[test]
@@ -1132,6 +1362,8 @@ mod tests {
         let m = ApproxMeasure { dpi: 96 };
         let mut p = InboxPage::new(Lang::Zh, 0);
         p.commands.clear();
+        // The search box is in the title bar (above y = 0), placed by the control center.
+        p.title_search = Some(Rect::new(450, -35, 240, 26));
         let now = std::time::Instant::now();
         let lay = p.layout(PANEL, 96, &m);
         // Source menu: the trigger opens it with "all" over the button; choosing acts.
@@ -1255,6 +1487,50 @@ mod tests {
         p.click(InboxHit::Action(Action::Delete));
         assert_eq!(p.commands.last(), Some(&UiCommand::Delete(vec![5])));
         assert!(p.selected.is_none());
+    }
+
+    /// Opening an unread notification marks it read but does not take it off the list: in
+    /// "Unread" it stays (shown as read) until the list is refreshed or the folder changes.
+    #[test]
+    fn opened_unread_stays_until_refresh() {
+        let mut p = InboxPage::new(Lang::Zh, 0);
+        p.click(InboxHit::Filter(Filter::Unread));
+        p.commands.clear();
+        p.set_data(vec![n(5, false), n(4, false)]);
+        p.click(InboxHit::Row(5));
+        // The service's answer after marking it read: 5 is no longer unread.
+        p.set_data(vec![n(4, false)]);
+        let ids: Vec<i64> = p.items.iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![5, 4]);
+        assert!(p.items[0].read);
+        assert_eq!(p.selected, Some(5));
+        // Marked unread again and back from the service: listed once.
+        p.set_data(vec![n(5, false), n(4, false)]);
+        assert_eq!(p.items.iter().filter(|n| n.id == 5).count(), 1);
+        p.set_data(vec![n(4, false)]);
+        // Deleting or archiving it does take it away.
+        p.click(InboxHit::Action(Action::Delete));
+        p.set_data(vec![n(4, false)]);
+        assert_eq!(p.items.iter().map(|n| n.id).collect::<Vec<_>>(), vec![4]);
+        // Refresh: only what is unread now.
+        p.click(InboxHit::Row(4));
+        p.click(InboxHit::Refresh);
+        p.set_data(vec![]);
+        assert!(p.items.is_empty());
+    }
+
+    /// The inbox asks for unread ones first, and one just opened keeps its place.
+    #[test]
+    fn inbox_lists_unread_first() {
+        assert!(Filter::Inbox.query().unread_first);
+        assert!(Filter::Unread.query().unread_first);
+        assert!(!Filter::Archived.query().unread_first);
+        let mut p = InboxPage::new(Lang::Zh, 0);
+        p.set_data(vec![n(4, false), n(9, true), n(2, true)]);
+        p.click(InboxHit::Row(4));
+        // Read now, the service lists it after the newer read one.
+        p.set_data(vec![n(9, true), n(4, true), n(2, true)]);
+        assert_eq!(p.items.iter().map(|n| n.id).collect::<Vec<_>>(), vec![4, 9, 2]);
     }
 
     #[test]

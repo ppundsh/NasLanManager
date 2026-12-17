@@ -24,7 +24,7 @@ pub enum Command {
     CloseInbox,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Status {
     pub connected: bool,
     pub counts: Counts,
@@ -79,8 +79,14 @@ pub fn status() -> Status {
 }
 
 fn set_status(s: Status) {
-    *STATUS.lock().unwrap_or_else(|p| p.into_inner()) = s;
-    tray::post_status_changed();
+    let changed = {
+        let mut cur = STATUS.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::replace(&mut *cur, s) != s
+    };
+    // A retry that fails again changes nothing: no tray update.
+    if changed {
+        tray::post_status_changed();
+    }
 }
 
 /// Sends a command to the link thread (any thread).
@@ -96,39 +102,37 @@ pub fn take_events() -> Vec<UiEvent> {
 }
 
 fn publish(ev: UiEvent) {
-    let mut q = EVENTS.lock().unwrap_or_else(|p| p.into_inner());
-    // Only the newest list / DHCP state matters (the queue must not grow while the control
-    // center is closed).
-    if matches!(ev, UiEvent::Inbox(_)) {
-        q.retain(|e| !matches!(e, UiEvent::Inbox(_)));
+    let open = crate::center::is_open();
+    queue_event(&mut EVENTS.lock().unwrap_or_else(|p| p.into_inner()), ev, open);
+    tray::post_status_changed();
+}
+
+/// Queues `ev` for the control center. With the window closed nothing is kept (opening it
+/// starts from fresh data and discards the queue); while open only the newest list and
+/// status of each kind matter.
+fn queue_event(q: &mut Vec<UiEvent>, ev: UiEvent, window_open: bool) {
+    if !window_open {
+        return;
     }
-    if matches!(ev, UiEvent::Dhcp(_)) {
-        q.retain(|e| !matches!(e, UiEvent::Dhcp(_)));
-    }
-    if matches!(ev, UiEvent::SmtpStatus(_)) {
-        q.retain(|e| !matches!(e, UiEvent::SmtpStatus(_)));
-    }
-    if matches!(ev, UiEvent::SyslogStatus(_)) {
-        q.retain(|e| !matches!(e, UiEvent::SyslogStatus(_)));
-    }
-    if matches!(ev, UiEvent::SnmpStatus(_)) {
-        q.retain(|e| !matches!(e, UiEvent::SnmpStatus(_)));
-    }
-    if matches!(ev, UiEvent::UpsStatus(_)) {
-        q.retain(|e| !matches!(e, UiEvent::UpsStatus(_)));
-    }
-    if matches!(ev, UiEvent::NasStatus(_)) {
-        q.retain(|e| !matches!(e, UiEvent::NasStatus(_)));
-    }
-    if matches!(ev, UiEvent::ForwardStatus(_)) {
-        q.retain(|e| !matches!(e, UiEvent::ForwardStatus(_)));
-    }
-    if matches!(ev, UiEvent::WebhookStatus(_)) {
-        q.retain(|e| !matches!(e, UiEvent::WebhookStatus(_)));
+    let kind = |e: &UiEvent| -> Option<u8> {
+        Some(match e {
+            UiEvent::Inbox(_) => 0,
+            UiEvent::Dhcp(_) => 1,
+            UiEvent::SmtpStatus(_) => 2,
+            UiEvent::SyslogStatus(_) => 3,
+            UiEvent::SnmpStatus(_) => 4,
+            UiEvent::NtpStatus(_) => 5,
+            UiEvent::UpsStatus(_) => 6,
+            UiEvent::NasStatus(_) => 7,
+            UiEvent::ForwardStatus(_) => 8,
+            UiEvent::WebhookStatus(_) => 9,
+            _ => return None,
+        })
+    };
+    if let Some(k) = kind(&ev) {
+        q.retain(|e| kind(e) != Some(k));
     }
     q.push(ev);
-    drop(q);
-    tray::post_status_changed();
 }
 
 pub fn start(dev: bool) {
@@ -154,19 +158,34 @@ pub fn start(dev: bool) {
 
 async fn run(name: String, lang: Lang, rx: UnboundedReceiver<Command>) {
     tokio::spawn(commands(name.clone(), lang, rx));
+    let mut wait = FIRST_RETRY;
     loop {
-        if let Err(e) = subscription(&name, lang).await {
+        let mut connected = false;
+        if let Err(e) = subscription(&name, lang, &mut connected).await {
             eprintln!("service link: {e}");
         }
         set_status(DISCONNECTED);
-        *DEVICES.lock().unwrap_or_else(|p| p.into_inner()) = (None, None);
-        tray::post_jump_list();
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        let had = std::mem::take(&mut *DEVICES.lock().unwrap_or_else(|p| p.into_inner()));
+        if had.0.is_some() || had.1.is_some() {
+            tray::post_jump_list();
+        }
+        wait = if connected { FIRST_RETRY } else { next_backoff(wait) };
+        tokio::time::sleep(wait).await;
     }
 }
 
-async fn subscription(name: &str, lang: Lang) -> Result<(), IpcError> {
+/// Retry delay after the connection to the service is lost; it doubles while the service
+/// stays unreachable, up to [`LAST_RETRY`].
+const FIRST_RETRY: Duration = Duration::from_secs(5);
+const LAST_RETRY: Duration = Duration::from_secs(60);
+
+fn next_backoff(d: Duration) -> Duration {
+    (d * 2).min(LAST_RETRY)
+}
+
+async fn subscription(name: &str, lang: Lang, connected: &mut bool) -> Result<(), IpcError> {
     let mut c = Client::new(pipe::connect(name).await?);
+    *connected = true;
     c.call(Request::Hello {
         client: "nlm-manager".into(),
         protocol: PROTOCOL_VERSION,
@@ -205,6 +224,7 @@ async fn subscription(name: &str, lang: Lang) -> Result<(), IpcError> {
             Event::Syslog(st) => publish(UiEvent::SyslogStatus(st)),
             Event::Snmp(st) => publish(UiEvent::SnmpStatus(st)),
             Event::Webhook(st) => publish(UiEvent::WebhookStatus(st)),
+            Event::Ntp(st) => publish(UiEvent::NtpStatus(st)),
             Event::Forward(st) => publish(UiEvent::ForwardStatus(st)),
             Event::Ups(st) => {
                 set_device(None, Some((*st).clone()));
@@ -236,6 +256,14 @@ struct Plan {
     retention: bool,
     /// The UI is waiting for an answer: report a failure to connect.
     from_ui: bool,
+}
+
+impl Plan {
+    /// Whether this needs a connection: a reload only lists the inbox, which nobody shows
+    /// while the control center is closed.
+    fn needs_service(&self, inbox_open: bool) -> bool {
+        self.request.is_some() || self.retention || (self.reload && inbox_open)
+    }
 }
 
 fn plan(cmd: Command, query: &mut Option<Query>) -> Plan {
@@ -293,6 +321,7 @@ fn plan(cmd: Command, query: &mut Option<Query>) -> Plan {
             | UiCommand::UpsScan(_)
             | UiCommand::UpsCommands
             | UiCommand::UpsRun(_)
+            | UiCommand::ResetUpsCalibration
             | UiCommand::LoadNas
             | UiCommand::LoadGuard
             | UiCommand::NasTest { .. }
@@ -362,6 +391,18 @@ async fn commands(name: String, lang: Lang, mut rx: UnboundedReceiver<Command>) 
                 publish(UiEvent::CertificateRenewed(r));
                 continue;
             }
+            Command::Ui(UiCommand::ResetUpsCalibration) => {
+                let dev = DEV.get().copied().unwrap_or(false);
+                let r = tokio::task::spawn_blocking(move || {
+                    run_elevated(dev, lang, |res| {
+                        format!("ups calibration reset --result \"{}\"", res.display())
+                    })
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                publish(UiEvent::UpsCalibrationReset(r));
+                continue;
+            }
             Command::Ui(UiCommand::LoadReceivers) => {
                 load_receivers(&name, lang).await;
                 continue;
@@ -429,6 +470,9 @@ async fn commands(name: String, lang: Lang, mut rx: UnboundedReceiver<Command>) 
                     break;
                 }
             }
+        }
+        if !p.needs_service(query.is_some()) {
+            continue;
         }
         let Ok(pipe) = pipe::connect(&name).await else {
             if p.from_ui {
@@ -593,10 +637,9 @@ async fn device(c: UiCommand, name: &str, lang: Lang) {
                     let dev = DEV.get().copied().unwrap_or(false);
                     let pid = std::process::id();
                     tokio::task::spawn_blocking(move || {
-                        run_elevated(dev, lang, |res| {
-                            format!("ups run {cmd} --grant {pid} --result \"{}\"", res.display())
-                        })
-                        .map(|_| ())
+                        // Refused here, before any UAC prompt, when the name is not plain.
+                        ups_run_args(&cmd, pid, std::path::Path::new(""))?;
+                        run_elevated(dev, lang, |res| ups_run_args(&cmd, pid, res).unwrap_or_default()).map(|_| ())
                     })
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
@@ -870,11 +913,16 @@ async fn load_receivers(name: &str, lang: Lang) {
             Response::Webhook(s) => s,
             other => return Err(format!("{other:?}")),
         };
+        let ntp_status = match c.call(Request::NtpStatus).await.map_err(|e| e.to_string())? {
+            Response::Ntp(s) => s,
+            other => return Err(format!("{other:?}")),
+        };
         Ok(ReceiversView {
             smtp: config.smtp,
             syslog: config.syslog,
             snmp: config.snmp,
             webhook: config.webhook,
+            ntp: config.ntp,
             senders: config.senders,
             tls: config.tls,
             reservations: config.network.dhcp.reservations,
@@ -884,6 +932,7 @@ async fn load_receivers(name: &str, lang: Lang) {
             syslog_status,
             snmp_status,
             webhook_status,
+            ntp_status,
         })
     }
     .await;
@@ -1066,4 +1115,80 @@ fn run_elevated(dev: bool, lang: Lang, args: impl FnOnce(&std::path::Path) -> St
     };
     let _ = std::fs::remove_file(&res_path);
     outcome
+}
+
+/// The elevated command line for one UPS instant command. `cmd` comes from the NUT server
+/// (LIST CMD), so anything but a plain command name is refused before it reaches a command
+/// line (it could otherwise add its own --result / --grant arguments).
+fn ups_run_args(cmd: &str, pid: u32, result: &std::path::Path) -> Result<String, String> {
+    if !nlm_core::ups::is_command_name(cmd) {
+        return Err(format!("invalid UPS command name {cmd:?}"));
+    }
+    Ok(format!("ups run {cmd} --grant {pid} --result \"{}\"", result.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With only the tray icon (no inbox open), a reload from a count change needs no
+    /// connection to the service.
+    #[test]
+    fn idle_reload_needs_no_connection() {
+        let reload = Plan {
+            reload: true,
+            ..Default::default()
+        };
+        assert!(!reload.needs_service(false));
+        assert!(reload.needs_service(true), "the inbox is open: list it");
+        let ask = Plan {
+            request: Some(Request::Counts),
+            ..Default::default()
+        };
+        assert!(ask.needs_service(false));
+        let retention = Plan {
+            retention: true,
+            ..Default::default()
+        };
+        assert!(retention.needs_service(false));
+    }
+
+    /// While the control center is closed nothing is kept for it (opening it discards the
+    /// queue anyway); while open the newest of each status replaces the older one.
+    #[test]
+    fn events_are_queued_only_for_an_open_window() {
+        let mut q = Vec::new();
+        queue_event(&mut q, UiEvent::Error("x".into()), false);
+        queue_event(&mut q, UiEvent::NtpStatus(Default::default()), false);
+        assert!(q.is_empty());
+        queue_event(&mut q, UiEvent::NtpStatus(Default::default()), true);
+        queue_event(&mut q, UiEvent::NtpStatus(Default::default()), true);
+        queue_event(&mut q, UiEvent::Error("x".into()), true);
+        assert_eq!(q.len(), 2);
+    }
+
+    /// The service is down: retries back off from 5 s to 60 s, and start over after a
+    /// connection.
+    #[test]
+    fn reconnect_backs_off() {
+        let mut d = Duration::from_secs(5);
+        let mut seen = vec![d.as_secs()];
+        for _ in 0..6 {
+            d = next_backoff(d);
+            seen.push(d.as_secs());
+        }
+        assert_eq!(seen, vec![5, 10, 20, 40, 60, 60, 60]);
+    }
+
+    #[test]
+    fn ups_run_refuses_injected_arguments() {
+        let res = std::path::Path::new(r"C:\Temp\r.txt");
+        assert_eq!(
+            super::ups_run_args("beeper.disable", 7, res).unwrap(),
+            r#"ups run beeper.disable --grant 7 --result "C:\Temp\r.txt""#
+        );
+        for bad in ["x --result C:\\Windows\\a --grant 1", "a\"b", "", "a b"] {
+            assert!(super::ups_run_args(bad, 7, res).is_err(), "{bad:?}");
+        }
+    }
 }

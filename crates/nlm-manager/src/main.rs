@@ -38,6 +38,8 @@ mod receivers;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod settings_home;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod settings_search;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod text;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ui;

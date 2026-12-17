@@ -7,6 +7,7 @@ pub mod nas;
 pub mod net;
 pub mod netplan;
 pub mod notification;
+pub mod ntp;
 pub mod sbom;
 pub mod smtp;
 pub mod snmp;

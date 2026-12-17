@@ -11,6 +11,7 @@ pub mod keyfile;
 pub mod logger;
 pub mod nas;
 pub mod netmode;
+pub mod ntp;
 pub mod paths;
 #[cfg(windows)]
 pub mod pipe_server;

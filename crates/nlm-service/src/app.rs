@@ -44,6 +44,7 @@ pub struct App {
     smtp: Mutex<Option<SmtpHandle>>,
     syslog: Mutex<Option<crate::syslog::SyslogHandle>>,
     snmp: Mutex<Option<crate::snmp::SnmpHandle>>,
+    ntp: Mutex<Option<crate::ntp::NtpHandle>>,
     webhook: Mutex<Option<crate::webhook::WebhookHandle>>,
     forward: Mutex<Option<crate::forward::ForwardHandle>>,
     ups: Mutex<Option<crate::ups::UpsHandle>>,
@@ -186,6 +187,7 @@ impl App {
             smtp: Mutex::new(None),
             syslog: Mutex::new(None),
             snmp: Mutex::new(None),
+            ntp: Mutex::new(None),
             webhook: Mutex::new(None),
             forward: Mutex::new(None),
             ups: Mutex::new(None),
@@ -241,6 +243,14 @@ impl App {
             None => store.delete_secret(name),
         }
         .map_err(|e| e.to_string())
+    }
+
+    pub fn attach_ntp(&self, h: crate::ntp::NtpHandle) {
+        *self.ntp.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
+    }
+
+    fn ntp(&self) -> Option<crate::ntp::NtpHandle> {
+        self.ntp.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     pub fn attach_snmp(&self, h: crate::snmp::SnmpHandle) {
@@ -504,6 +514,12 @@ impl App {
             if let Some(why) = self.stored_secret_elsewhere(&req).await {
                 return Response::error(ErrorCode::Forbidden, why);
             }
+            if req.targets_this_pc() {
+                return Response::error(
+                    ErrorCode::Forbidden,
+                    "tests against this PC itself need an administrator (elevated) client",
+                );
+            }
             if let Some(kind) = req.outbound_kind() {
                 let ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -590,6 +606,7 @@ impl App {
                     .or(cfg.nas.issue())
                     .or(cfg.updates.issue())
                     .or(cfg.guard.issue())
+                    .or(cfg.port_conflict())
                 {
                     return Ok(Response::error(ErrorCode::BadRequest, e));
                 }
@@ -613,6 +630,9 @@ impl App {
                     s.nudge();
                 }
                 if let Some(s) = self.syslog() {
+                    s.nudge();
+                }
+                if let Some(s) = self.ntp() {
                     s.nudge();
                 }
                 if let Some(s) = self.snmp() {
@@ -837,6 +857,20 @@ impl App {
                 let stats = store.ups_stats_between(from, to)?;
                 Response::UpsHistory { samples, stats }
             }
+            Request::ResetSnmpState => {
+                if let Some(s) = self.snmp() {
+                    s.reset_replay();
+                }
+                info!("snmp: v3 sender state reset");
+                Response::Ok
+            }
+            Request::ResetUpsCalibration => {
+                if let Some(u) = self.ups() {
+                    u.reset_calibration();
+                }
+                info!("ups: runtime calibration reset");
+                Response::Ok
+            }
             Request::CancelShutdown => {
                 if let Some(u) = self.ups() {
                     u.cancel_shutdown();
@@ -917,6 +951,7 @@ impl App {
                 }
                 Err(e) => Response::error(ErrorCode::Internal, e),
             },
+            Request::NtpStatus => Response::Ntp(self.ntp().map(|s| s.status()).unwrap_or_default()),
             Request::SnmpStatus => Response::Snmp(self.snmp().map(|s| s.status()).unwrap_or_default()),
             Request::SyslogStatus => Response::Syslog(self.syslog().map(|s| s.status()).unwrap_or_default()),
             Request::SmtpStatus => Response::Smtp(self.smtp().map(|s| s.status()).unwrap_or_default()),
@@ -1140,12 +1175,18 @@ mod tests {
         assert!(!forbidden(
             app.handle(nas("https://192.168.137.92/", true, None), false).await
         ));
-        // Typed credentials may go anywhere; administrators may test anything.
-        assert!(!forbidden(
-            app.handle(nas("http://127.0.0.1:9", false, Some("x")), false).await
-        ));
+        // Typed credentials may go to another device; administrators may test anything.
+        assert_eq!(
+            app.stored_secret_elsewhere(&nas("http://10.0.0.9", false, Some("x")))
+                .await,
+            None
+        );
         assert!(!forbidden(
             app.handle(nas("http://127.0.0.1:9", false, None), true).await
+        ));
+        // But never this PC itself for an unelevated caller (the service runs as SYSTEM).
+        assert!(forbidden(
+            app.handle(nas("http://127.0.0.1:9", false, Some("x")), false).await
         ));
         let ups = |host: &str, password: Option<&str>| Request::UpsTest {
             host: host.into(),
@@ -1155,7 +1196,8 @@ mod tests {
             password: password.map(str::to_string),
         };
         assert!(forbidden(app.handle(ups("10.0.0.5", None), false).await));
-        assert!(!forbidden(app.handle(ups("127.0.0.1", Some("x")), false).await));
+        assert!(forbidden(app.handle(ups("127.0.0.1", Some("x")), false).await));
+        assert!(!forbidden(app.handle(ups("127.0.0.1", Some("x")), true).await));
     }
 
     /// F1b: NAS / UPS credentials belong to their address.
