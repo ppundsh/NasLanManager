@@ -5,8 +5,7 @@
 
 use crate::bridge::{ConfigChange, UiCommand, UiEvent};
 use crate::form::{
-    begin_card, begin_dialog, bw, card_header, end_card, end_dialog, field_row, para_lines, seam, El, Form, FormPage,
-    Tone,
+    begin_card, begin_dialog, card_header, end_card, end_dialog, field_row, para_lines, seam, El, Form, FormPage, Tone,
 };
 use crate::settings_home::SetSub;
 use crate::text::{tr, Lang};
@@ -39,11 +38,20 @@ pub enum Target {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardHit {
     Toggle(Item),
-    EditLimits,
+    EditLimits(Limits),
     Save,
     Cancel,
     Go(Target),
     Refresh,
+}
+
+/// Which numbers the limits dialog edits: the row that opened it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limits {
+    /// DHCP packets per second (in all, per MAC) and new MACs per minute.
+    Dhcp,
+    /// Connections per minute per address.
+    Connections,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,8 +75,8 @@ enum Control {
     /// Always on: nothing to change.
     Fixed,
     Toggle(Item, bool),
-    /// A value set in the limits dialog.
-    Limits(String),
+    /// Values set in the limits dialog (one line each), and which part of it.
+    Limits(Vec<String>, Limits),
     /// Set in another area: its state, whether that is the best setting (otherwise the state
     /// shows in yellow), and a button.
     Go(Target, String, bool),
@@ -92,7 +100,8 @@ pub struct GuardPage {
     /// The settings and status shown; `None` until loaded (the page then shows "loading";
     /// "find a setting" lays it out with the defaults meanwhile).
     pub(crate) data: Option<(AppConfig, GuardStatus)>,
-    editing: bool,
+    /// The limits dialog, while open.
+    editing: Option<Limits>,
     busy: bool,
     result: Option<Result<(), String>>,
     pub connected: bool,
@@ -118,7 +127,7 @@ impl GuardPage {
             lang,
             form: Form::default(),
             data: None,
-            editing: false,
+            editing: None,
             busy: false,
             result: None,
             connected: false,
@@ -139,7 +148,7 @@ impl GuardPage {
                 self.busy = false;
                 match r {
                     Ok(_) => {
-                        self.editing = false;
+                        self.editing = None;
                         self.result = Some(Ok(()));
                         self.load();
                     }
@@ -288,24 +297,14 @@ impl GuardPage {
                         Control::Toggle(Item::RogueDhcp, g.rogue_dhcp_alert),
                     ),
                     row(
-                        tr(l, "DHCP 速率限制", "DHCP rate limit"),
+                        tr(l, "DHCP 速率限制與耗竭防護（Starvation）", "DHCP rate limit and starvation guard"),
                         tr(
                             l,
-                            "超過的封包直接丟棄，避免大量請求拖慢服務。",
-                            "Packets over the limit are dropped, so a flood cannot slow the service.",
+                            "超過速率的封包直接丟棄，避免大量請求拖慢服務；限制新出現的 MAC 數量，只配發給已登記的裝置時本來就不會被耗盡。",
+                            "Packets over the rate are dropped, so a flood cannot slow the service; new MAC addresses are limited (with registered devices only, the pool cannot be drained anyway).",
                         ),
                         Kind::Recommended,
-                        Control::Limits(limits),
-                    ),
-                    row(
-                        tr(l, "DHCP 耗竭防護（Starvation）", "DHCP starvation guard"),
-                        tr(
-                            l,
-                            "限制新出現的 MAC 數量；只配發給已登記的裝置時本來就不會被耗盡。",
-                            "Limits new MAC addresses; with registered devices only, the pool cannot be drained anyway.",
-                        ),
-                        Kind::Recommended,
-                        Control::Limits(starve),
+                        Control::Limits(vec![limits, starve], Limits::Dhcp),
                     ),
                 ],
             },
@@ -396,7 +395,7 @@ impl GuardPage {
                             "Too many connections from one address are refused (SMTP, syslog TCP, webhook).",
                         ),
                         Kind::Recommended,
-                        Control::Limits(conns),
+                        Control::Limits(vec![conns], Limits::Connections),
                     ),
                 ],
             },
@@ -606,26 +605,28 @@ impl FormPage for GuardPage {
     }
 
     fn order(&self) -> Vec<GField> {
-        if self.editing {
-            vec![
-                GField::DhcpRate,
-                GField::DhcpPerMac,
-                GField::NewMacs,
-                GField::Connections,
-            ]
-        } else {
-            Vec::new()
+        match self.editing {
+            Some(Limits::Dhcp) => vec![GField::DhcpRate, GField::DhcpPerMac, GField::NewMacs],
+            Some(Limits::Connections) => vec![GField::Connections],
+            None => Vec::new(),
         }
     }
 
     fn modal(&self, panel: Rect, dpi: u32, ms: &dyn Measure) -> Option<Vec<El<GuardHit, GField>>> {
-        if !self.editing {
-            return None;
-        }
+        let which = self.editing?;
         let s = |v| scale(v, dpi);
         let l = self.lang;
         let mut v = Vec::new();
-        let (dlg, mut y) = begin_dialog(&mut v, panel, s(640), tr(l, "防護數值", "Protection limits"), dpi);
+        let (dlg, mut y) = begin_dialog(
+            &mut v,
+            panel,
+            s(640),
+            match which {
+                Limits::Dhcp => tr(l, "DHCP 速率限制與耗竭防護", "DHCP rate limit and starvation guard"),
+                Limits::Connections => tr(l, "連線速率限制", "Connection rate limit"),
+            },
+            dpi,
+        );
         let (x, cw) = (dlg.x, dlg.w);
         let rows = [
             (
@@ -649,7 +650,8 @@ impl FormPage for GuardPage {
                 tr(l, "連線／分鐘（每個位址）", "Connections per minute per address"),
             ),
         ];
-        for (f, label) in rows {
+        let shown = self.order();
+        for (f, label) in rows.into_iter().filter(|(f, _)| shown.contains(f)) {
             field_row(&mut v, x, y, cw, label, f, "", s(120), dpi);
             y += s(44);
         }
@@ -699,13 +701,13 @@ impl FormPage for GuardPage {
                 }
                 self.save(g, fsd);
             }
-            GuardHit::EditLimits => {
+            GuardHit::EditLimits(which) => {
                 self.result = None;
                 self.fill();
-                self.editing = true;
+                self.editing = Some(which);
             }
             GuardHit::Cancel => {
-                self.editing = false;
+                self.editing = None;
                 self.result = None;
             }
             GuardHit::Save => {
@@ -817,7 +819,7 @@ impl FormPage for GuardPage {
         }
         y = end_card(&mut v, ci, by) + gap;
         if let Some(r) = &self.result {
-            if !self.editing {
+            if self.editing.is_none() {
                 let (t, tone) = match r {
                     Ok(()) => (tr(l, "已套用", "Applied").to_string(), Tone::Ok),
                     Err(e) => (e.clone(), Tone::Err),
@@ -869,53 +871,44 @@ impl FormPage for GuardPage {
                         Tone::Ok,
                     )),
                     Control::Toggle(item, on) => {
-                        // Off is shown in yellow.
+                        // Off is shown in yellow; the text ends 12 px left of the switch.
                         let good = on;
+                        let sw = crate::form::toggle_rect(x + cw, ry + s(30), dpi);
                         v.push(El::Right(
-                            Rect::new(cx, ry + s(20), control_w - s(52), s(20)),
+                            Rect::new(cx, ry + s(20), sw.x - s(12) - cx, s(20)),
                             on_off(l, on),
                             Font::Body,
                             if good { Tone::Primary } else { Tone::Caution },
                         ));
-                        v.push(El::Toggle(
-                            crate::form::toggle_rect(x + cw, ry + s(30), dpi),
-                            GuardHit::Toggle(item),
-                            on,
-                            !busy_or_off,
-                        ));
+                        v.push(El::Toggle(sw, GuardHit::Toggle(item), on, !busy_or_off));
                     }
-                    Control::Limits(text) => {
+                    Control::Limits(lines, which) => {
                         let label = tr(l, "編輯", "Edit");
-                        let w = bw(ms, label, dpi);
-                        v.push(El::Right(
-                            Rect::new(cx, ry + s(20), control_w - w - s(10), s(20)),
-                            text,
-                            Font::Caption,
-                            Tone::Primary,
-                        ));
-                        v.push(El::Subtle(
-                            crate::form::row_end_rect(x + cw, ry + s(14) + s(15), label, dpi, ms),
-                            GuardHit::EditLimits,
-                            label.into(),
-                            !busy_or_off,
-                        ));
+                        let b = crate::form::row_end_rect(x + cw, ry + s(29), label, dpi, ms);
+                        // One line per value, centred together on the button.
+                        let n = lines.len() as i32;
+                        let top = ry + s(30) - n * s(20) / 2;
+                        for (k, text) in lines.into_iter().enumerate() {
+                            v.push(El::Right(
+                                Rect::new(cx, top + k as i32 * s(20), b.x - s(12) - cx, s(20)),
+                                text,
+                                Font::Caption,
+                                Tone::Primary,
+                            ));
+                        }
+                        v.push(El::Subtle(b, GuardHit::EditLimits(which), label.into(), !busy_or_off));
                     }
                     Control::Go(t, state, good) => {
                         let label = tr(l, "前往設定", "Settings");
-                        let w = bw(ms, label, dpi);
+                        let b = crate::form::row_end_rect(x + cw, ry + s(29), label, dpi, ms);
                         // Not the best setting (off, plain, old TLS…): in yellow.
                         v.push(El::Right(
-                            Rect::new(cx, ry + s(20), control_w - w - s(10), s(20)),
+                            Rect::new(cx, ry + s(20), b.x - s(12) - cx, s(20)),
                             state,
                             Font::Caption,
                             if good { Tone::Primary } else { Tone::Caution },
                         ));
-                        v.push(El::Subtle(
-                            crate::form::row_end_rect(x + cw, ry + s(14) + s(15), label, dpi, ms),
-                            GuardHit::Go(t),
-                            label.into(),
-                            true,
-                        ));
+                        v.push(El::Subtle(b, GuardHit::Go(t), label.into(), true));
                     }
                 }
                 ry += (s(44) + lines * s(18)).max(s(62));
@@ -961,9 +954,31 @@ mod tests {
             other => panic!("{other:?}"),
         }
         p.apply(UiEvent::NetworkApplied(Ok(vec![])));
+        // DHCP rate and starvation are one row with one Edit; the connection rate is its own.
+        let edits: Vec<Limits> = els
+            .iter()
+            .filter_map(|e| match e {
+                El::Subtle(_, GuardHit::EditLimits(w), ..) => Some(*w),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edits, vec![Limits::Dhcp, Limits::Connections]);
+        let fields = |p: &GuardPage| -> Vec<GField> {
+            p.modal(panel, 96, &m)
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    El::Input(_, f, ..) => Some(*f),
+                    _ => None,
+                })
+                .collect()
+        };
+        p.click(GuardHit::EditLimits(Limits::Connections));
+        assert_eq!(fields(&p), vec![GField::Connections]);
+        p.click(GuardHit::Cancel);
         // Limits: a dialog; bad numbers are refused.
-        p.click(GuardHit::EditLimits);
-        assert!(p.modal(panel, 96, &m).is_some());
+        p.click(GuardHit::EditLimits(Limits::Dhcp));
+        assert_eq!(fields(&p), vec![GField::DhcpRate, GField::DhcpPerMac, GField::NewMacs]);
         p.form.refresh(GField::DhcpRate, "x");
         p.click(GuardHit::Save);
         assert!(matches!(p.result, Some(Err(_))));
@@ -975,6 +990,37 @@ mod tests {
         ));
         p.click(GuardHit::Go(Target::Sub(SetSub::Smtp)));
         assert_eq!(p.goto, Some(Target::Sub(SetSub::Smtp)));
+    }
+
+    /// A row's state text (開啟, 全部 50 / 秒…) ends left of its switch or button, with a gap:
+    /// right-aligned text must not run under the control.
+    #[test]
+    fn row_text_clears_its_control() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 700);
+        let mut p = GuardPage::new(Lang::Zh);
+        p.connected = true;
+        p.apply(UiEvent::Guard(Box::new((AppConfig::default(), GuardStatus::default()))));
+        let (els, _) = p.build(panel, 96, &m);
+        let controls: Vec<Rect> = els
+            .iter()
+            .filter_map(|e| match e {
+                El::Toggle(r, ..) | El::Subtle(r, ..) => Some(*r),
+                _ => None,
+            })
+            .collect();
+        let mut checked = 0;
+        for e in &els {
+            let El::Right(r, t, ..) = e else { continue };
+            for c in &controls {
+                let same_row = r.y < c.y + c.h && c.y < r.y + r.h;
+                if same_row {
+                    checked += 1;
+                    assert!(r.x + r.w <= c.x - 8, "{t:?} {r:?} runs into {c:?}");
+                }
+            }
+        }
+        assert!(checked >= 8, "{checked}");
     }
 
     /// The time server's protections are listed read-only (always on), with a link to its

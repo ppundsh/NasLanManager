@@ -4,6 +4,7 @@
 use crate::bridge::UiCommand;
 use crate::text::{source_label, tr, Lang};
 use nlm_core::notification::{Folder, Notification, Query, Severity, Source};
+use nlm_fluent::anim::TimedSpring;
 use nlm_fluent::color::Rgb;
 use nlm_fluent::flyout::{self, Flyout};
 use nlm_fluent::frame::{Align, Font, Frame, Measure};
@@ -12,6 +13,8 @@ use nlm_fluent::textinput::{self as ti, Edit, Key, KeyReply, TextInput};
 use nlm_fluent::theme::Theme;
 use nlm_fluent::widgets::{self, Interaction, ScrollBar};
 use nlm_fluent::Rect;
+use std::collections::HashMap;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
@@ -206,6 +209,32 @@ struct Layout {
     bar: ScrollBar,
 }
 
+/// A change of the listed notifications, animating (docs/ui-design.zh-TW.md §8): rows in
+/// both lists move from where they were shown to their new slot, new rows slide in from the
+/// side `dir` and fade in, rows no longer listed slide out to the other side and fade out.
+struct ListMotion {
+    /// 0 → 1 on a critically damped spring (as the settings sub-page slide, Tor §5.2).
+    spring: TimedSpring,
+    /// The slot (row index) each row already listed was shown at when the change came.
+    from: HashMap<i64, f32>,
+    /// +1: new rows come from the right (and leaving ones go left); -1 the reverse.
+    dir: i32,
+    /// Rows no longer listed, with the slot they were shown at.
+    leaving: Vec<(Notification, f32)>,
+}
+
+impl ListMotion {
+    /// Where row `id` (now at `slot`) is drawn: (slot, horizontal offset in row widths,
+    /// opacity).
+    fn place(&self, id: i64, slot: usize, now: Instant) -> (f32, f32, f32) {
+        let e = self.spring.value(now).clamp(0.0, 1.0);
+        match self.from.get(&id) {
+            Some(&was) => (was + (slot as f32 - was) * e, 0.0, 1.0),
+            None => (slot as f32, self.dir as f32 * (1.0 - e), e),
+        }
+    }
+}
+
 pub struct InboxPage {
     lang: Lang,
     filter: Filter,
@@ -236,6 +265,12 @@ pub struct InboxPage {
     grab: Option<i32>,
     /// Seconds east of UTC, for showing local times.
     utc_offset: i64,
+    /// The list changing (new notifications, another folder or filter), see [`ListMotion`].
+    motion: Option<ListMotion>,
+    /// The side the next list comes from: set by a folder switch (by the folders' order).
+    next_dir: i32,
+    /// A list has been shown: the first one just appears (the page fades in meanwhile).
+    shown: bool,
     pub commands: Vec<UiCommand>,
 }
 
@@ -341,6 +376,9 @@ impl InboxPage {
             confirm_pending: false,
             grab: None,
             utc_offset,
+            motion: None,
+            next_dir: 0,
+            shown: false,
             commands: vec![UiCommand::Load(Filter::Inbox.query())],
         }
     }
@@ -544,6 +582,7 @@ impl InboxPage {
         self.menu.as_ref().is_some_and(|(_, f)| f.animating(now))
             || self.chevrons.animating(now)
             || self.hovers.animating(now)
+            || self.motion.as_ref().is_some_and(|m| m.spring.animating(now))
     }
 
     /// The open menu, over everything else on the page.
@@ -651,7 +690,12 @@ impl InboxPage {
 
     /// New list from the service (for the current filter). Notifications opened here keep
     /// their place: still listed under "Unread", still among the unread ones in the inbox.
-    pub fn set_data(&mut self, mut items: Vec<Notification>) {
+    pub fn set_data(&mut self, items: Vec<Notification>) {
+        self.set_data_at(items, Instant::now());
+    }
+
+    /// [`Self::set_data`] at `now`: the change animates from what is shown at `now`.
+    pub fn set_data_at(&mut self, mut items: Vec<Notification>, now: Instant) {
         if self.filter != Filter::Archived {
             // Unread again (marked so here or elsewhere): nothing to keep.
             self.kept.retain(|k| !items.iter().any(|n| n.id == k.id && !n.read));
@@ -663,11 +707,56 @@ impl InboxPage {
             let kept: std::collections::HashSet<i64> = self.kept.iter().map(|k| k.id).collect();
             items.sort_by_key(|n| (n.read && !kept.contains(&n.id), std::cmp::Reverse(n.id)));
         }
+        self.start_motion(&items, now);
         self.items = items;
         self.loaded = true;
         if self.selected.is_some_and(|id| !self.items.iter().any(|n| n.id == id)) {
             self.selected = None;
         }
+    }
+
+    /// Starts the animation from the rows shown at `now` to `items` (nothing when the first
+    /// list arrives or the rows stay where they are).
+    fn start_motion(&mut self, items: &[Notification], now: Instant) {
+        let dir = match std::mem::take(&mut self.next_dir) {
+            0 => 1,
+            d => d,
+        };
+        if !std::mem::replace(&mut self.shown, true) {
+            return;
+        }
+        let shown: HashMap<i64, f32> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let slot = self.motion.as_ref().map_or(i as f32, |m| m.place(n.id, i, now).0);
+                (n.id, slot)
+            })
+            .collect();
+        let leaving: Vec<(Notification, f32)> = self
+            .items
+            .iter()
+            .filter(|n| !items.iter().any(|x| x.id == n.id))
+            .map(|n| (n.clone(), shown[&n.id]))
+            .collect();
+        let still = leaving.is_empty()
+            && items.len() == self.items.len()
+            && items
+                .iter()
+                .enumerate()
+                .all(|(i, n)| shown.get(&n.id) == Some(&(i as f32)));
+        if still {
+            return;
+        }
+        let mut spring = TimedSpring::critical(0.0);
+        spring.set_target(1.0, now);
+        self.motion = Some(ListMotion {
+            spring,
+            from: shown,
+            dir,
+            leaving,
+        });
     }
 
     fn selected_item(&self) -> Option<&Notification> {
@@ -846,6 +935,9 @@ impl InboxPage {
     pub fn click(&mut self, hit: InboxHit) {
         match hit {
             InboxHit::Filter(f) if f != self.filter => {
+                // The new folder's list comes from its side (收件匣 → 未讀 → 封存).
+                let pos = |x: Filter| FILTERS.iter().position(|y| *y == x).unwrap_or(0);
+                self.next_dir = if pos(f) > pos(self.filter) { 1 } else { -1 };
                 self.filter = f;
                 self.reload();
             }
@@ -953,11 +1045,14 @@ impl InboxPage {
         measure: &dyn Measure,
         hover: Option<InboxHit>,
         pressed: Option<InboxHit>,
+        now: Instant,
     ) {
         let l = self.lang;
         let lay = self.layout(panel, dpi, measure);
         self.clamp_scroll(&lay);
-        let now = std::time::Instant::now();
+        if self.motion.as_ref().is_some_and(|m| !m.spring.animating(now)) {
+            self.motion = None;
+        }
         let bulk_open = matches!(self.menu, Some((Menu::Bulk | Menu::ConfirmDelete, _)));
         let menu_is = |m: Menu| matches!(self.menu, Some((x, _)) if x == m);
         let (source_open, level_open) = (menu_is(Menu::Source), menu_is(Menu::Level));
@@ -1073,80 +1168,111 @@ impl InboxPage {
             };
             f.text(inner, msg, Font::Body, t.text_muted, Align::Center);
         }
-        let now = now_unix();
+        let unix_now = now_unix();
         let pad = s(14);
-        let first = (self.scroll / lay.row_h).max(0) as usize;
-        let visible = (inner.h / lay.row_h + 2) as usize;
-        for (i, n) in self.items.iter().enumerate().skip(first).take(visible) {
-            let y = inner.y + i as i32 * lay.row_h - self.scroll;
-            let row = Rect::new(inner.x, y, inner.w, lay.row_h);
-            let selected = self.selected == Some(n.id);
-            if selected {
-                f.rect(row, t.accent.tint(t.dark), 1.0);
-                f.pill(
-                    Rect::new(row.x + s(3), row.y + (row.h - s(16)) / 2, s(3).max(2), s(16)),
-                    t.accent.base,
+        // Every row where it is drawn now: (row, slot, offset in row widths, opacity, index);
+        // rows leaving the list have no index.
+        let mut rows: Vec<(&Notification, f32, f32, f32, Option<usize>)> = Vec::new();
+        match &self.motion {
+            Some(mo) => {
+                let e = mo.spring.value(now).clamp(0.0, 1.0);
+                for (n, slot) in &mo.leaving {
+                    rows.push((n, *slot, -(mo.dir as f32) * e, 1.0 - e, None));
+                }
+                for (i, n) in self.items.iter().enumerate() {
+                    let (slot, dx, a) = mo.place(n.id, i, now);
+                    rows.push((n, slot, dx, a, Some(i)));
+                }
+            }
+            None => {
+                let first = (self.scroll / lay.row_h).max(0) as usize;
+                let visible = (inner.h / lay.row_h + 2) as usize;
+                for (i, n) in self.items.iter().enumerate().skip(first).take(visible) {
+                    rows.push((n, i as f32, 0.0, 1.0, Some(i)));
+                }
+            }
+        }
+        for (n, slot, dx, alpha, index) in rows {
+            let y = inner.y + (slot * lay.row_h as f32).round() as i32 - self.scroll;
+            if y + lay.row_h <= inner.y || y >= inner.bottom() || alpha <= 0.0 {
+                continue;
+            }
+            // Each row on its own, so it can move and fade as a whole.
+            let mut rf = Frame::default();
+            {
+                let f = &mut rf;
+                let row = Rect::new(inner.x, y, inner.w, lay.row_h);
+                let selected = self.selected == Some(n.id);
+                if selected {
+                    f.rect(row, t.accent.tint(t.dark), 1.0);
+                    f.pill(
+                        Rect::new(row.x + s(3), row.y + (row.h - s(16)) / 2, s(3).max(2), s(16)),
+                        t.accent.base,
+                        1.0,
+                    );
+                } else if hover == Some(InboxHit::Row(n.id)) {
+                    f.rect(row, t.overlay, t.rail_alphas().0 * 0.6);
+                }
+                let dot_x = row.x + pad + s(4);
+                f.circle(
+                    dot_x as f32,
+                    (row.y + s(20)) as f32,
+                    s(4) as f32,
+                    severity_color(t, n.severity),
                     1.0,
                 );
-            } else if hover == Some(InboxHit::Row(n.id)) {
-                f.rect(row, t.overlay, t.rail_alphas().0 * 0.6);
-            }
-            let dot_x = row.x + pad + s(4);
-            f.circle(
-                dot_x as f32,
-                (row.y + s(20)) as f32,
-                s(4) as f32,
-                severity_color(t, n.severity),
-                1.0,
-            );
-            let tx = row.x + pad + s(16);
-            let time = when(l, n.received_at, now, self.utc_offset);
-            let time_w = measure.text_width(&time, Font::Caption);
-            let right = row.right() - pad;
-            f.text(
-                Rect::new(right - time_w, row.y + s(10), time_w, s(20)),
-                &time,
-                Font::Caption,
-                t.text_muted,
-                Align::Right,
-            );
-            let mut title_right = right - time_w - s(8);
-            if n.pinned {
-                f.glyph(
-                    Rect::new(title_right - s(16), row.y + s(10), s(16), s(20)),
-                    '\u{E718}',
-                    12,
+                let tx = row.x + pad + s(16);
+                let time = when(l, n.received_at, unix_now, self.utc_offset);
+                let time_w = measure.text_width(&time, Font::Caption);
+                let right = row.right() - pad;
+                f.text(
+                    Rect::new(right - time_w, row.y + s(10), time_w, s(20)),
+                    &time,
+                    Font::Caption,
                     t.text_muted,
+                    Align::Right,
                 );
-                title_right -= s(20);
-            }
-            let title_font = if n.read { Font::Body } else { Font::BodyStrong };
-            let title_color = if n.read { t.text_secondary } else { t.text_bright };
-            f.text(
-                Rect::new(tx, row.y + s(10), (title_right - tx).max(0), s(20)),
-                &n.title,
-                title_font,
-                title_color,
-                Align::Left,
-            );
-            let snippet = format!("{} · {}  {}", source_label(l, n.source), n.origin, first_line(&n.body));
-            f.text(
-                Rect::new(tx, row.y + s(32), (right - tx).max(0), s(18)),
-                snippet,
-                Font::Caption,
-                t.text_muted,
-                Align::Left,
-            );
-            if pressed == Some(InboxHit::Row(n.id)) {
-                widgets::press_overlay(f, row, t, dpi);
-            }
-            if i + 1 < self.items.len() {
-                f.rect(
-                    Rect::new(row.x + pad, row.bottom() - 1, row.w - 2 * pad, 1),
-                    t.divider,
-                    1.0,
+                let mut title_right = right - time_w - s(8);
+                if n.pinned {
+                    f.glyph(
+                        Rect::new(title_right - s(16), row.y + s(10), s(16), s(20)),
+                        '\u{E718}',
+                        12,
+                        t.text_muted,
+                    );
+                    title_right -= s(20);
+                }
+                let title_font = if n.read { Font::Body } else { Font::BodyStrong };
+                let title_color = if n.read { t.text_secondary } else { t.text_bright };
+                f.text(
+                    Rect::new(tx, row.y + s(10), (title_right - tx).max(0), s(20)),
+                    &n.title,
+                    title_font,
+                    title_color,
+                    Align::Left,
                 );
+                let snippet = format!("{} · {}  {}", source_label(l, n.source), n.origin, first_line(&n.body));
+                f.text(
+                    Rect::new(tx, row.y + s(32), (right - tx).max(0), s(18)),
+                    snippet,
+                    Font::Caption,
+                    t.text_muted,
+                    Align::Left,
+                );
+                if pressed == Some(InboxHit::Row(n.id)) {
+                    widgets::press_overlay(f, row, t, dpi);
+                }
+                if index.is_none_or(|i| i + 1 < self.items.len()) {
+                    f.rect(
+                        Rect::new(row.x + pad, row.bottom() - 1, row.w - 2 * pad, 1),
+                        t.divider,
+                        1.0,
+                    );
+                }
             }
+            rf.translate((dx * inner.w as f32).round() as i32, 0);
+            rf.fade(alpha);
+            f.append(rf);
         }
         f.clip(None);
         let active = self.grab.is_some() || hover == Some(InboxHit::Scrollbar);
@@ -1264,6 +1390,107 @@ mod tests {
     }
 
     const PANEL: Rect = Rect::new(195, 0, 945, 860);
+
+    /// Where each row's title is drawn: title → (x, y, alpha).
+    fn titles(p: &mut InboxPage, now: Instant) -> std::collections::HashMap<String, (i32, i32, f32)> {
+        let m = ApproxMeasure { dpi: 96 };
+        let t = Theme::new(true, Accent::default());
+        let mut f = Frame::default();
+        p.paint(&mut f, PANEL, 96, &t, &m, None, None, now);
+        f.ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Text(x) if x.text.starts_with('n') && x.text[1..].parse::<i64>().is_ok() => {
+                    Some((x.text.clone(), (x.rect.x, x.rect.y, x.alpha)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A new notification slides into the list (from the right) while the ones already there
+    /// move down to their new places; nothing jumps.
+    #[test]
+    fn new_notifications_slide_in() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut p = InboxPage::new(Lang::Zh, 0);
+        p.set_data_at(vec![n(2, true), n(1, true)], t0);
+        assert!(!p.animating(t0), "the first list just appears");
+        let rest = titles(&mut p, at(1));
+        let (x0, y2, _) = rest["n2"];
+        let y1 = rest["n1"].1;
+        let row = y1 - y2;
+        assert!(row > 0);
+        p.set_data_at(vec![n(3, false), n(2, true), n(1, true)], at(1000));
+        assert!(p.animating(at(1000)));
+        let start = titles(&mut p, at(1000));
+        assert_eq!(start["n2"].1, y2, "old rows start where they were");
+        assert_eq!(start["n1"].1, y1);
+        assert!(!start.contains_key("n3"), "the new one is not visible yet");
+        // One frame later it is just inside, at the right and nearly transparent.
+        let (nx, ny, na) = titles(&mut p, at(1016))["n3"];
+        assert!(
+            nx > x0 + 100 && na < 0.2,
+            "the new one starts off to the right: {:?}",
+            start["n3"]
+        );
+        assert_eq!(ny, y2, "in its own slot");
+        let mid = titles(&mut p, at(1120));
+        assert!(mid["n2"].1 > y2 && mid["n2"].1 < y2 + row, "moving down: {mid:?}");
+        assert!(mid["n3"].0 < nx && mid["n3"].0 > x0);
+        let end = at(4000);
+        assert!(!p.animating(end));
+        let done = titles(&mut p, end);
+        assert_eq!(done["n3"], (x0, y2, 1.0));
+        assert_eq!(done["n2"].1, y2 + row);
+        assert_eq!(done["n1"].1, y1 + row);
+    }
+
+    /// Switching folders slides by their order (收件匣 → 未讀 → 封存: from the right; back:
+    /// from the left); a notification in both folders moves to its place instead, and ones
+    /// not in the new folder leave to the other side.
+    #[test]
+    fn folder_switch_slides_and_inserts() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut p = InboxPage::new(Lang::Zh, 0);
+        // The inbox lists unread first: n3, n1, then n2 (read).
+        p.set_data_at(vec![n(3, false), n(2, true), n(1, false)], t0);
+        let rest = titles(&mut p, at(1));
+        let x0 = rest["n3"].0;
+        assert!(rest["n3"].1 < rest["n1"].1 && rest["n1"].1 < rest["n2"].1, "{rest:?}");
+        // Inbox → Unread: n3 and n1 stay put, n2 leaves to the left, fading.
+        p.click(InboxHit::Filter(Filter::Unread));
+        p.set_data_at(vec![n(3, false), n(1, false)], at(1000));
+        let s = titles(&mut p, at(1000));
+        assert_eq!(s["n3"], rest["n3"], "in both, same place: still");
+        assert_eq!(s["n1"], rest["n1"]);
+        assert_eq!(s["n2"], rest["n2"], "the leaving one starts in place");
+        let mid = titles(&mut p, at(1120));
+        assert!(
+            mid["n2"].0 < x0 && mid["n2"].2 < 1.0,
+            "leaves left, fading: {:?}",
+            mid["n2"]
+        );
+        assert_eq!(mid["n1"], rest["n1"]);
+        let done = titles(&mut p, at(4000));
+        assert!(!done.contains_key("n2"), "gone once it has left");
+        // Unread → Inbox (back): the one coming back slides in from the left.
+        p.click(InboxHit::Filter(Filter::Inbox));
+        p.set_data_at(vec![n(3, false), n(2, true), n(1, false)], at(5000));
+        let s = titles(&mut p, at(5016));
+        assert!(s["n2"].0 < x0 - 100, "from the left: {:?}", s["n2"]);
+        assert_eq!(s["n2"].1, rest["n2"].1, "into its own slot");
+        assert!(p.animating(at(5016)) && !p.animating(at(9000)));
+        // Inbox → Archived (nothing in common): all of it leaves left, the archive comes from
+        // the right.
+        p.click(InboxHit::Filter(Filter::Archived));
+        p.set_data_at(vec![n(7, true)], at(10_000));
+        let s = titles(&mut p, at(10_060));
+        assert!(s["n3"].0 < x0 && s["n7"].0 > x0, "{s:?}");
+        assert_eq!(titles(&mut p, at(14_000))["n7"], (x0, rest["n3"].1, 1.0));
+    }
 
     #[test]
     fn bulk_actions_use_the_filters_and_confirm_deletes() {
@@ -1413,7 +1640,7 @@ mod tests {
         p.set_data(vec![]);
         let mut f = Frame::default();
         let t = Theme::new(true, Accent::default());
-        p.paint(&mut f, PANEL, 96, &t, &m, None, None);
+        p.paint(&mut f, PANEL, 96, &t, &m, None, None, Instant::now());
         let texts: Vec<String> = f
             .ops
             .iter()
@@ -1542,12 +1769,12 @@ mod tests {
         assert!(matches!(&p.commands[0], UiCommand::Load(q) if q.folder == Some(Folder::Archived)));
         let theme = Theme::new(true, Accent::default());
         let mut f = Frame::default();
-        p.paint(&mut f, PANEL, 96, &theme, &m, None, None);
+        p.paint(&mut f, PANEL, 96, &theme, &m, None, None, Instant::now());
         assert!(f.ops.iter().any(|o| matches!(o, Op::Text(t) if t.text == "Loading…")));
         p.set_data((0..100).map(|i| n(i, true)).collect());
         assert!(p.wheel(-120, PANEL.x + 60, 300, PANEL, 96, &m));
         let mut f = Frame::default();
-        p.paint(&mut f, PANEL, 96, &theme, &m, None, None);
+        p.paint(&mut f, PANEL, 96, &theme, &m, None, None, Instant::now());
         assert!(f
             .ops
             .iter()
