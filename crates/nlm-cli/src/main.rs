@@ -45,6 +45,10 @@
 //!                                 folder (elevated; for adding NAS details)
 //!   nas password <pw> | --clear   the NAS password (elevated)
 //!   update | update download   latest release / download and verify its installer
+//!   update install <path> --wait-pid <pid> [--result <file>]
+//!                              start a downloaded installer (elevated; the control center
+//!                              runs this through UAC: only administrators can read the
+//!                              download folder). Only an installer directly in that folder.
 //!   cert                       the receivers' TLS certificate
 //!   cert renew [--result <file>]   replace it now (elevated; --result for the control center)
 //!   network [state]            network changes made by NasLanManager
@@ -694,6 +698,25 @@ async fn main() {
     } else {
         false
     };
+    // Start a downloaded installer (elevated, local: the service already verified it).
+    if args.first().map(String::as_str) == Some("update") && args.get(1).map(String::as_str) == Some("install") {
+        let result = args.windows(2).find(|w| w[0] == "--result").map(|w| w[1].clone());
+        let outcome = parse_install(&args[2..]).and_then(|(path, pid)| update_install(dev, &path, pid));
+        let text = match &outcome {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("error\n{e}"),
+        };
+        if let Some(f) = result {
+            if let Err(e) = write_result(&f, &text) {
+                eprintln!("error: {f}: {e}");
+            }
+        }
+        if let Err(e) = outcome {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(e) = run(dev, args).await {
         eprintln!("error: {e}");
         std::process::exit(1);
@@ -703,6 +726,68 @@ async fn main() {
 /// `snmp send-test <host> [port] [community] [text]`: an SNMPv2c trap with a QNAP-style
 /// warning OID and the text as a varbind.
 /// `ntp query <host> [port]`: one request, prints stratum, offset and delay.
+/// `update install <path> --wait-pid <pid> [--result <file>]`: the installer and the
+/// control center's process id (the installer waits for it to exit).
+fn parse_install(args: &[String]) -> Result<(String, u32), String> {
+    let path = args
+        .first()
+        .filter(|p| !p.starts_with("--"))
+        .ok_or("missing installer path")?;
+    let pid = args
+        .windows(2)
+        .find(|w| w[0] == "--wait-pid")
+        .and_then(|w| w[1].parse().ok())
+        .ok_or("missing --wait-pid <pid>")?;
+    Ok((path.clone(), pid))
+}
+
+/// The service's download folder (`%ProgramData%` from the known-folder API, not the
+/// environment; under `--dev` the dev data folder).
+fn updates_dir(dev: bool) -> Option<std::path::PathBuf> {
+    let base = if dev {
+        std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("NasLanManager-dev"))
+    } else {
+        nlm_netcfg::program_data().map(|d| d.join("NasLanManager"))
+    };
+    base.map(|d| d.join("updates"))
+}
+
+/// Starts the installer at `path` with `--update --wait-pid <pid>`: only one directly in the
+/// download folder (by name and, now that we can read it, by the real folder: no link or
+/// junction on the way), docs/security-review.zh-TW.md F2.
+#[cfg(windows)]
+fn update_install(dev: bool, path: &str, pid: u32) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let dir = updates_dir(dev).ok_or("cannot find the download folder")?;
+    let dir_text = dir.to_str().ok_or("download folder is not Unicode")?;
+    if !nlm_core::update::is_update_installer(path, dir_text) {
+        return Err(format!("{path}: not in the update folder"));
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("{path}: not a plain file"));
+    }
+    let real_dir = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
+    let real = std::path::Path::new(path)
+        .canonicalize()
+        .map_err(|e| format!("{path}: {e}"))?;
+    if real.parent() != Some(real_dir.as_path()) {
+        return Err(format!("{path}: not in the update folder"));
+    }
+    std::process::Command::new(&real)
+        .args(["--update", "--wait-pid", &pid.to_string()])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(not(windows))]
+fn update_install(_dev: bool, _path: &str, _pid: u32) -> Result<(), String> {
+    let _ = updates_dir;
+    Err("installers run on Windows only".into())
+}
+
 fn ntp_query(args: &[String]) -> Result<(), String> {
     let host = args.first().ok_or("usage: nlm-cli ntp query <host> [port]")?;
     let port: u16 = match args.get(1) {
@@ -821,6 +906,24 @@ fn now_unix() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_install_arguments() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::parse_install(&a(&[
+                r"C:\u\NasLanManager-Setup-1-x64.exe",
+                "--wait-pid",
+                "42",
+                "--result",
+                "r"
+            ])),
+            Ok((r"C:\u\NasLanManager-Setup-1-x64.exe".to_string(), 42))
+        );
+        assert!(super::parse_install(&a(&["--wait-pid", "42"])).is_err());
+        assert!(super::parse_install(&a(&["x.exe"])).is_err());
+        assert!(super::parse_install(&a(&["x.exe", "--wait-pid", "x"])).is_err());
+    }
+
     /// The secrets come from the bytes whose hash was checked, never from a second read: a
     /// file swapped after the check (while UAC was shown) must not reach the service.
     #[test]

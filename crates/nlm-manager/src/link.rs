@@ -772,9 +772,11 @@ async fn device(c: UiCommand, name: &str, lang: Lang) {
         }
         UiCommand::InstallUpdate => {
             let r = match ask(name, lang, Request::UpdateDownload).await {
-                Ok(Response::UpdateReady(path)) => tokio::task::spawn_blocking(move || start_installer(&path, lang))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string())),
+                Ok(Response::UpdateReady(path)) => {
+                    tokio::task::spawn_blocking(move || start_installer(&path, dev(), lang))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                }
                 Ok(other) => Err(format!("{other:?}")),
                 Err(e) => Err(e),
             };
@@ -804,45 +806,26 @@ fn open_url(url: &str) {
 }
 
 /// Starts the verified installer through UAC (it closes this program while updating).
-fn start_installer(path: &str, lang: Lang) -> Result<String, String> {
-    use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    // Only the service's download in its own folder, never a path somebody else named
-    // (docs/security-review.zh-TW.md F2). Judged from the path text: that folder is readable
-    // only by administrators and the service, so this (unelevated) process cannot open the
-    // file — the elevated installer can.
-    let dir = known_program_data().map(|d| d.join("NasLanManager").join("updates"));
-    let inside = dir
-        .as_deref()
-        .and_then(|d| d.to_str())
-        .is_some_and(|d| nlm_core::update::is_update_installer(path, d));
-    if !inside && !(dev() && path.to_ascii_lowercase().ends_with(".exe")) {
-        return Err(format!("{path}: not in the update folder"));
-    }
-    let verb = HSTRING::from("runas");
-    let file = HSTRING::from(path);
-    // Same as CBXShell: an in-place update that waits for this control center to exit.
-    let args = HSTRING::from(format!("--update --wait-pid {}", std::process::id()));
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        lpVerb: PCWSTR(verb.as_ptr()),
-        lpFile: PCWSTR(file.as_ptr()),
-        lpParameters: PCWSTR(args.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
+/// The installer sits in the service's folder, which only administrators can read, so the
+/// shell cannot start it for this (unelevated) process: an elevated nlm-cli checks the path
+/// and starts it instead.
+fn start_installer(path: &str, dev: bool, lang: Lang) -> Result<String, String> {
+    // The service's download folder; under `nlm-service --console`, its dev data folder.
+    let base = if dev {
+        std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("NasLanManager-dev"))
+    } else {
+        known_program_data().map(|d| d.join("NasLanManager"))
     };
-    // SAFETY: the strings outlive the call.
-    match unsafe { ShellExecuteExW(&mut info) } {
-        Ok(()) => Ok(path.to_string()),
-        Err(e) if e.code().0 as u32 == 0x8007_04C7 => Err(tr(
-            lang,
-            "已取消（未允許系統管理員權限）",
-            "Cancelled (no administrator rights)",
-        )
-        .into()),
-        Err(e) => Err(e.to_string()),
-    }
+    let dir = base
+        .map(|d| d.join("updates"))
+        .and_then(|d| d.to_str().map(str::to_string))
+        .unwrap_or_default();
+    let pid = std::process::id();
+    update_install_args(path, &dir, pid, std::path::Path::new(""))?;
+    run_elevated(dev, lang, |res| {
+        update_install_args(path, &dir, pid, res).unwrap_or_default()
+    })
+    .map(|_| path.to_string())
 }
 
 /// Forwarding configuration and counts for the forwarding page.
@@ -1127,6 +1110,19 @@ fn ups_run_args(cmd: &str, pid: u32, result: &std::path::Path) -> Result<String,
     Ok(format!("ups run {cmd} --grant {pid} --result \"{}\"", result.display()))
 }
 
+/// The elevated command line that starts a downloaded installer: `nlm-cli update install`
+/// checks the path again (it can read the folder) and starts it. Only an installer directly
+/// in the service's download folder (docs/security-review.zh-TW.md F2).
+fn update_install_args(path: &str, updates_dir: &str, pid: u32, result: &std::path::Path) -> Result<String, String> {
+    if !nlm_core::update::is_update_installer(path, updates_dir) {
+        return Err(format!("{path}: not in the update folder"));
+    }
+    Ok(format!(
+        "update install \"{path}\" --wait-pid {pid} --result \"{}\"",
+        result.display()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1189,6 +1185,27 @@ mod tests {
         );
         for bad in ["x --result C:\\Windows\\a --grant 1", "a\"b", "", "a b"] {
             assert!(super::ups_run_args(bad, 7, res).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The downloaded installer is started by an elevated nlm-cli: the unelevated shell
+    /// cannot open the admin-only download folder (so ShellExecuteEx "runas" on the installer
+    /// itself fails with "cannot access"). Only an installer in that folder goes on the
+    /// command line.
+    #[test]
+    fn update_install_goes_through_the_cli() {
+        let dir = r"C:\ProgramData\NasLanManager\updates";
+        let res = std::path::Path::new(r"C:\Temp\r.txt");
+        let ok = r"C:\ProgramData\NasLanManager\updates\NasLanManager-Setup-0.1.6-x64.exe";
+        assert_eq!(
+            super::update_install_args(ok, dir, 42, res).unwrap(),
+            r#"update install "C:\ProgramData\NasLanManager\updates\NasLanManager-Setup-0.1.6-x64.exe" --wait-pid 42 --result "C:\Temp\r.txt""#
+        );
+        for bad in [
+            r"C:\Users\x\NasLanManager-Setup-0.1.6-x64.exe",
+            "C:\\ProgramData\\NasLanManager\\updates\\NasLanManager-Setup-1\" --result C:\\x .exe",
+        ] {
+            assert!(super::update_install_args(bad, dir, 42, res).is_err(), "{bad}");
         }
     }
 }

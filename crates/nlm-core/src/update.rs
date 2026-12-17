@@ -167,7 +167,8 @@ pub fn installer_file_name(version: &str) -> String {
 /// (`%ProgramData%\NasLanManager\updates`), judged from the text alone: that folder is
 /// readable only by administrators and the service, so the control center (an ordinary
 /// user) cannot look at the file; the elevated installer can. No `.`/`..`, no stream
-/// (`:`), no `\\?\` forms, and the installer's own name.
+/// (`:`), no `\\?\` forms, and the installer's own name in plain characters (no quote or
+/// space: the path is put on nlm-cli's command line).
 pub fn is_update_installer(path: &str, updates_dir: &str) -> bool {
     let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
     let (p, d) = (norm(path), norm(updates_dir));
@@ -177,7 +178,11 @@ pub fn is_update_installer(path: &str, updates_dir: &str) -> bool {
     let Some((parent, name)) = p.rsplit_once('\\') else {
         return false;
     };
-    parent == d && name.starts_with("naslanmanager-setup-") && name.ends_with(".exe") && !name.contains(':')
+    // Only the characters our installer names use: the path goes on a command line.
+    let plain = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    parent == d && plain && name.starts_with("naslanmanager-setup-") && name.ends_with(".exe")
 }
 
 #[cfg(test)]
@@ -205,6 +210,11 @@ mod tests {
             r"C:\ProgramData\NasLanManager\updates\NasLanManager-Setup-0.1.3-x64.exe:evil.exe",
             r"\\?\C:\ProgramData\NasLanManager\updates\NasLanManager-Setup-0.1.3-x64.exe",
             r"NasLanManager-Setup-0.1.3-x64.exe",
+            // It goes on a command line (nlm-cli update install "<path>"): no quote, no
+            // control characters, no argument of its own.
+            "C:\\ProgramData\\NasLanManager\\updates\\NasLanManager-Setup-1\" --dir C:\\x .exe",
+            "C:\\ProgramData\\NasLanManager\\updates\\NasLanManager-Setup-1\n.exe",
+            "C:\\ProgramData\\NasLanManager\\updates\\NasLanManager-Setup-1 --x.exe",
         ] {
             assert!(!is_update_installer(bad, d), "{bad}");
         }
