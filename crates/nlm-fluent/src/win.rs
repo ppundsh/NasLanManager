@@ -9,7 +9,7 @@ use crate::metrics::{self as m, font_height, scale};
 pub use crate::textinput::{Key, KeyReply};
 use crate::theme::{Accent, Theme};
 use crate::Rect;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Instant;
 use windows::core::{w, HSTRING, PCWSTR};
@@ -17,16 +17,16 @@ use windows::Win32::Foundation::SIZE;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmDefWindowProc, DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
+    DwmDefWindowProc, DwmExtendFrameIntoClientArea, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    GdiFlush, GetDC, GetTextExtentPoint32W, InvalidateRect, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
-    SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DT_WORDBREAK, FONT_WEIGHT, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
-    TRANSPARENT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, GdiFlush, GetDC, GetTextExtentPoint32W, InvalidateRect, ReleaseDC, ScreenToClient,
+    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FONT_WEIGHT, HBITMAP, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -46,9 +46,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, IsZoomed, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, HTCAPTION, HTCLIENT, HTTOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowRect, IsIconic, IsZoomed, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HTCAPTION, HTCLIENT, HTTOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO,
     NCCALCSIZE_PARAMS, SIZE_MINIMIZED, SM_CXPADDEDBORDER, SM_CYCAPTION, SM_CYSIZEFRAME, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -58,6 +58,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_NCCALCSIZE: u32 = 0x0083;
 const WM_NCHITTEST: u32 = 0x0084;
+const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const WM_NCLBUTTONUP: u32 = 0x00A2;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const HTMINBUTTON: isize = 8;
+const HTMAXBUTTON: isize = 9;
+const HTCLOSE: isize = 20;
+const DWMWA_CAPTION_BUTTON_BOUNDS: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(5);
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 /// Posted by [`wake`]: the app should pull new data ([`App::poll`]).
 const WM_APP_WAKE: u32 = WM_APP + 40;
@@ -522,6 +529,46 @@ fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
     })
 }
 
+const SC_MINIMIZE: usize = 0xF020;
+const SC_CLOSE: usize = 0xF060;
+const SC_RESTORE: usize = 0xF120;
+
+thread_local! {
+    /// The caption button under the last non-client press (0 = none).
+    static CAPTION_PRESSED: Cell<isize> = const { Cell::new(0) };
+}
+
+fn is_caption_code(code: isize) -> bool {
+    matches!(code, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
+}
+
+/// While maximized, `DwmDefWindowProc` stops hit-testing the caption buttons DWM still
+/// draws, so the close button could not be clicked; hit-test them here instead.
+unsafe fn maximized_caption_hit(hwnd: HWND, sx: i32, sy: i32) -> Option<isize> {
+    if !IsZoomed(hwnd).as_bool() {
+        return None;
+    }
+    let mut wr = RECT::default();
+    GetWindowRect(hwnd, &mut wr).ok()?;
+    let mut b = RECT::default();
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CAPTION_BUTTON_BOUNDS,
+        &mut b as *mut RECT as *mut _,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .ok()?;
+    let mut origin = POINT::default();
+    let _ = ClientToScreen(hwnd, &mut origin);
+    let bounds = crate::Rect::new(b.left, b.top, b.right - b.left, b.bottom - b.top);
+    let hit = m::caption_button(bounds, origin.y - wr.top, sx - wr.left, sy - wr.top)?;
+    Some(match hit {
+        m::CaptionButton::Minimize => HTMINBUTTON,
+        m::CaptionButton::Maximize => HTMAXBUTTON,
+        m::CaptionButton::Close => HTCLOSE,
+    })
+}
+
 unsafe fn resize_frame_h(hwnd: HWND) -> i32 {
     let dpi = GetDpiForWindow(hwnd).max(96);
     GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
@@ -833,6 +880,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return hit;
             }
             let (sx, sy) = lparam_xy(lp);
+            if let Some(code) = maximized_caption_hit(hwnd, sx, sy) {
+                return LRESULT(code);
+            }
             let mut pt = POINT { x: sx, y: sy };
             let _ = ScreenToClient(hwnd, &mut pt);
             if !IsZoomed(hwnd).as_bool() && pt.y < resize_frame_h(hwnd) {
@@ -847,6 +897,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(HTCAPTION as isize);
             }
             hit
+        }
+        // Our own caption-button hits (maximized only): act on release over the same button,
+        // and keep DefWindowProc from tracking them with the classic non-client buttons.
+        WM_NCLBUTTONDOWN if is_caption_code(wp.0 as isize) => {
+            CAPTION_PRESSED.with(|p| p.set(wp.0 as isize));
+            LRESULT(0)
+        }
+        WM_NCLBUTTONUP if is_caption_code(wp.0 as isize) => {
+            let pressed = CAPTION_PRESSED.with(|p| p.replace(0));
+            if pressed == wp.0 as isize {
+                let cmd = match pressed {
+                    HTMINBUTTON => SC_MINIMIZE,
+                    HTMAXBUTTON => SC_RESTORE,
+                    _ => SC_CLOSE,
+                };
+                let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd), LPARAM(0));
+            }
+            LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {

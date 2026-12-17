@@ -74,8 +74,54 @@ pub const SCROLLBAR_W: i32 = 10;
 pub const SCROLLBAR_MARGIN: i32 = 4;
 pub const WHEEL_STEP: i32 = 50;
 
+/// A caption button drawn by DWM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptionButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Which caption button a point is on while the window is maximized. DWM still draws the
+/// buttons then, but `DwmDefWindowProc` no longer hit-tests them, so the host does.
+/// `bounds` is `DWMWA_CAPTION_BUTTON_BOUNDS` (window-relative); `inset` is how far the
+/// client top sits below the window top (the frame pushed off screen); `x`, `y` are
+/// window-relative. The buttons are drawn from the client top, `bounds.h` tall, and split
+/// into equal thirds; anything right of them (off screen) counts as Close.
+pub fn caption_button(bounds: Rect, inset: i32, x: i32, y: i32) -> Option<CaptionButton> {
+    if bounds.w <= 0 || bounds.h <= 0 || x < bounds.x || y < 0 || y >= inset + bounds.h {
+        return None;
+    }
+    Some(match (x - bounds.x) * 3 / bounds.w {
+        0 => CaptionButton::Minimize,
+        1 => CaptionButton::Maximize,
+        _ => CaptionButton::Close,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn maximized_caption_buttons() {
+        use super::{caption_button, CaptionButton::*};
+        use crate::Rect;
+        // Measured on a maximized 2560-px-wide window: bounds 2373..2519 x 0..30 relative
+        // to the window, whose top 8 px are off screen; DWM draws the buttons below them.
+        let b = Rect::new(2373, 0, 146, 30);
+        let y = 8 + 15;
+        assert_eq!(caption_button(b, 8, 2373 + 10, y), Some(Minimize));
+        assert_eq!(caption_button(b, 8, 2373 + 73, y), Some(Maximize));
+        assert_eq!(caption_button(b, 8, 2519 - 10, y), Some(Close));
+        // The very top-right pixel of the screen still closes (Fitts's law).
+        assert_eq!(caption_button(b, 8, 2519, 8), Some(Close));
+        assert_eq!(caption_button(b, 8, 2519 + 7, 8), Some(Close));
+        // Left of the buttons, or below them, is title bar / page.
+        assert_eq!(caption_button(b, 8, 2373 - 1, y), None);
+        assert_eq!(caption_button(b, 8, 2400, 8 + 30), None);
+        // No bounds reported: nothing to hit.
+        assert_eq!(caption_button(Rect::default(), 8, 10, y), None);
+    }
+
     #[test]
     fn scaling() {
         assert_eq!(super::scale(195, 96), 195);
