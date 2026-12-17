@@ -3,8 +3,8 @@
 
 use crate::bridge::{ConfigChange, NasView, UiCommand, UiEvent};
 use crate::form::{
-    begin_card, begin_dialog, bw, card_header, duration, end_card, end_dialog, field_row, header_mid, label_w,
-    row_label, seam, value_rows, Built, El, Form, FormPage, Tone, CHEVRON_DOWN, CHEVRON_UP,
+    begin_card, begin_dialog, bw, card_header, duration, end_card, end_dialog, field_row, fold_begin, fold_end,
+    header_mid, label_w, row_label, seam, value_rows, Built, El, Form, FormPage, Tone,
 };
 use crate::text::{tr, Lang};
 use nlm_core::nas::{human_bytes, NasConfig, NasLink, NasStatus};
@@ -559,16 +559,17 @@ impl FormPage for NasPage {
                 Font::BodyStrong,
                 if hot { Tone::Caution } else { Tone::Primary },
             ));
+            let key = format!("disk {}", d.slot);
             if has_more {
-                v.push(El::Glyph(
+                v.push(El::Chevron(
                     Rect::new(x + cw - pad - s(22), y + s(17), s(22), s(22)),
-                    if open { CHEVRON_UP } else { CHEVRON_DOWN },
-                    10,
-                    Tone::Secondary,
+                    key.clone(),
+                    open,
                 ));
             }
             let mut cy = y + s(56);
-            if open {
+            fold_begin(&mut v, x, cy, cw, &key, open);
+            if self.form.fold_shown(&key, open) {
                 cy = seam(&mut v, x, cy, cw, dpi);
                 let details: Vec<(String, String)> = d.details.iter().map(|(k, v)| disk_detail(k, v, l)).collect();
                 let rows = details.len().div_ceil(2).max(1);
@@ -632,6 +633,7 @@ impl FormPage for NasPage {
                     cy = ry + s(12);
                 }
             }
+            fold_end(&mut v, cy);
             y = end_card(&mut v, ci, cy) + s(4);
         }
         y += s(m::CARD_GAP);
@@ -753,7 +755,6 @@ impl NasPage {
         let l = self.lang;
         let x = panel.x + s(m::CONTENT_LEFT_PAD);
         let cw = (panel.right() - x - s(m::CONTENT_LEFT_PAD)).max(s(300));
-        let pad = s(m::CARD_PAD);
         let on = self.connected && self.view.is_some();
         let mut v: Vec<El<NasHit, NasField>> = Vec::new();
         let mut y = s(m::FIRST_CARD_Y);
@@ -763,7 +764,6 @@ impl NasPage {
         let editing = self.editing;
         let gap = s(m::CARD_GAP).max(s(12));
         let edit_label = tr(l, "編輯", "Edit");
-        let ew = bw(ms, edit_label, dpi);
 
         // Connection card: switch in the header, settings below.
         let ci = begin_card(&mut v, x, y, cw);
@@ -784,7 +784,7 @@ impl NasPage {
             dpi,
         );
         v.push(El::Toggle(
-            Rect::new(x + cw - pad - s(40), header_mid(top, hy) - s(10), s(40), s(20)),
+            crate::form::toggle_rect(x + cw, header_mid(top, hy), dpi),
             NasHit::Enabled,
             saved.enabled,
             on && !self.busy,
@@ -837,12 +837,11 @@ impl NasPage {
                 Tone::Primary,
             ),
         ];
-        let ry = value_rows(&mut v, x, y, cw, &rows, dpi);
-        v.push(El::Button(
-            Rect::new(x + cw - pad - ew, y + s(8), ew, s(30)),
+        let ry = value_rows(&mut v, x, y, cw, &rows, dpi, ms);
+        v.push(El::Subtle(
+            crate::form::row_end_rect(x + cw, y + s(8) + s(15), edit_label, dpi, ms),
             NasHit::Edit(NasSect::Conn),
             edit_label.into(),
-            false,
             on && editing.is_none(),
         ));
         y = end_card(&mut v, ci, ry + s(6));
@@ -880,12 +879,11 @@ impl NasPage {
                 Tone::Primary,
             ),
         ];
-        let ry = value_rows(&mut v, x, y, cw, &rows, dpi);
-        v.push(El::Button(
-            Rect::new(x + cw - pad - ew, y + s(8), ew, s(30)),
+        let ry = value_rows(&mut v, x, y, cw, &rows, dpi, ms);
+        v.push(El::Subtle(
+            crate::form::row_end_rect(x + cw, y + s(8) + s(15), edit_label, dpi, ms),
             NasHit::Edit(NasSect::Alerts),
             edit_label.into(),
-            false,
             on && editing.is_none(),
         ));
         y = end_card(&mut v, ci, ry + s(6));
@@ -922,8 +920,7 @@ impl NasPage {
         let (dlg, y) = begin_dialog(&mut v, panel, s(720), title, dpi);
         let (x, cw) = (dlg.x, dlg.w);
         let y = y - s(14);
-        let bottom;
-        match sect {
+        let bottom = match sect {
             NasSect::Conn => {
                 let mut ry = y + s(14);
                 let url = field_row(
@@ -1048,7 +1045,7 @@ impl NasPage {
                 ));
                 ry += s(44);
                 ry = self.save_row(&mut v, x, ry, cw, dpi, ms);
-                bottom = ry;
+                ry
             }
             NasSect::Alerts => {
                 let mut ry = y + s(14);
@@ -1077,9 +1074,9 @@ impl NasPage {
                 );
                 ry += s(44);
                 ry = self.save_row(&mut v, x, ry, cw, dpi, ms);
-                bottom = ry;
+                ry
             }
-        }
+        };
         let _ = (pad, on, &status);
         end_dialog(&mut v, panel, bottom, dpi);
         Some(v)
@@ -1093,13 +1090,17 @@ impl NasPage {
         let on = self.connected && self.view.is_some();
         let save = tr(l, "儲存", "Save");
         let cancel = tr(l, "取消", "Cancel");
-        // Save and Cancel centred under the content (doc §10).
-        let cwid = bw(ms, cancel, dpi).max(s(100));
-        let sw = nlm_fluent::widgets::admin_button_width(save, dpi, ms).max(s(100));
-        let save_r = Rect::new(x + (cw - sw - s(8) - cwid) / 2, y, sw, s(32));
-        let cancel_r = Rect::new(save_r.right() + s(8), y, cwid, s(32));
-        v.push(El::Admin(save_r, NasHit::Save, save.into(), on && !self.busy));
-        v.push(El::Button(cancel_r, NasHit::Cancel, cancel.into(), false, !self.busy));
+        // Save (primary, shield) and Cancel, centred under the content (Tor ui-design §6.5).
+        let (save_r, _) = crate::form::dialog_buttons(
+            v,
+            x,
+            y,
+            cw,
+            (NasHit::Save, save, true, on && !self.busy),
+            (NasHit::Cancel, cancel, !self.busy),
+            dpi,
+            ms,
+        );
         let (note, tone) = if self.busy {
             (tr(l, "儲存中…", "Saving…").to_string(), Tone::Caution)
         } else {

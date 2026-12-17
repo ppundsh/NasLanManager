@@ -354,7 +354,8 @@ fn dechunk(mut b: &[u8]) -> Vec<u8> {
             break;
         }
         let start = i + 2;
-        let stop = (start + n).min(b.len());
+        // `n` is the peer's number: never add it unchecked (usize::MAX would wrap).
+        let stop = start + n.min(b.len() - start);
         out.extend_from_slice(&b[start..stop]);
         b = &b[(stop + 2).min(b.len())..];
     }
@@ -379,6 +380,16 @@ pub fn check(r: &Response, what: &str) -> Result<(), SendError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hostile chunk size (up to usize::MAX) must not overflow or panic; the body is cut
+    /// at what was actually received.
+    #[test]
+    fn dechunk_survives_huge_chunk_sizes() {
+        assert_eq!(dechunk(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n"), b"abc\r\n0\r\n\r\n");
+        assert_eq!(dechunk(b"fffffffffffffffe\r\nxy"), b"xy");
+        assert_eq!(dechunk(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), b"abcde");
+        assert_eq!(dechunk(b"10000000000000000\r\nabc"), b"");
+    }
 
     #[test]
     fn urls() {

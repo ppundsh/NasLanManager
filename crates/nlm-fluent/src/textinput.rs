@@ -29,6 +29,9 @@ pub enum Key {
     },
     Enter,
     Escape,
+    /// Arrow up / down (a text box ignores them; result lists move their selection).
+    Up,
+    Down,
     Tab {
         shift: bool,
     },
@@ -80,6 +83,9 @@ pub struct TextInput {
     pub default: String,
     /// The clear button was drawn in the last paint (so a click there clears).
     clear_shown: bool,
+    /// A search box (Tor ui-design §6.7): a magnifier on the left, the text 20 px further
+    /// right, and no underline while empty and not focused.
+    pub search: bool,
 }
 
 pub fn any_char(c: char) -> bool {
@@ -118,6 +124,7 @@ impl TextInput {
             reveal: false,
             default: String::new(),
             clear_shown: false,
+            search: false,
         };
         t.set_text(text);
         t
@@ -328,7 +335,7 @@ impl TextInput {
             }
             Key::Enter => Edit::Submit,
             Key::Escape => Edit::Cancel,
-            Key::Tab { .. } => Edit::Ignored,
+            Key::Tab { .. } | Key::Up | Key::Down => Edit::Ignored,
         }
     }
 
@@ -352,10 +359,11 @@ impl TextInput {
         let pad = Self::pad(dpi);
         let eye = if self.masked { scale(32, dpi) } else { 0 };
         let clear = if self.clear_shown { scale(26, dpi) } else { 0 };
+        let lead = if self.search { scale(20, dpi) } else { 0 };
         Rect::new(
-            rect.x + pad,
+            rect.x + pad + lead,
             rect.y,
-            (rect.w - 2 * pad - eye - clear).max(1),
+            (rect.w - 2 * pad - eye - clear - lead).max(1),
             rect.h - line_h,
         )
     }
@@ -399,7 +407,7 @@ impl TextInput {
         dpi: u32,
         m: &dyn Measure,
     ) {
-        let radius = scale(4, dpi) as f32;
+        let radius = scale(crate::metrics::RADIUS_BUTTON, dpi) as f32;
         let bg = if focused {
             t.card_bg
         } else if hover {
@@ -418,16 +426,42 @@ impl TextInput {
         } else {
             t.text_muted
         };
-        f.rect(
-            Rect::new(
-                rect.x + scale(1, dpi),
-                rect.bottom() - line_h,
-                rect.w - 2 * scale(1, dpi),
-                line_h,
-            ),
-            line,
-            1.0,
-        );
+        if !(self.search && self.text.is_empty() && !focused) {
+            f.rect(
+                Rect::new(
+                    rect.x + scale(1, dpi),
+                    rect.bottom() - line_h,
+                    rect.w - 2 * scale(1, dpi),
+                    line_h,
+                ),
+                line,
+                1.0,
+            );
+        }
+        if self.search {
+            // Magnifier (Tor ui-design §6.7): ring r 4.6 / line 1.3, handle to the lower
+            // right / line 1.5.
+            let k = dpi as f32 / 96.0;
+            let (cx, cy) = (
+                rect.x as f32 + Self::pad(dpi) as f32 + 5.0 * k,
+                rect.y as f32 + (rect.h - line_h) as f32 / 2.0 - 0.5 * k,
+            );
+            let r = 4.6 * k;
+            let ring: Vec<(f32, f32)> = (0..=24)
+                .map(|i| {
+                    let a = i as f32 / 24.0 * std::f32::consts::TAU;
+                    (cx + r * a.cos(), cy + r * a.sin())
+                })
+                .collect();
+            f.stroke(ring, 1.3 * k, t.text_secondary, 1.0);
+            let d = r * std::f32::consts::FRAC_1_SQRT_2;
+            f.stroke(
+                vec![(cx + d, cy + d), (cx + d + 3.2 * k, cy + d + 3.2 * k)],
+                1.5 * k,
+                t.text_secondary,
+                1.0,
+            );
+        }
 
         let pad = Self::pad(dpi);
         self.clear_shown = focused && !self.text.is_empty();
@@ -650,5 +684,54 @@ mod tests {
         assert_eq!(t.scroll, 0);
         t.click(r.x + 10 + m.text_width("012", Font::Body) + 1, r, false, 96, &m);
         assert_eq!(t.caret(), 3);
+    }
+
+    /// Tor ui-design §6.7: a search box has a magnifier on the left (the text starts 20 px
+    /// further right) and no underline while empty and not focused.
+    #[test]
+    fn search_box_has_a_magnifier_and_a_quiet_underline() {
+        use crate::frame::Op;
+        let m = ApproxMeasure { dpi: 96 };
+        let theme = crate::theme::Theme::new(false, crate::theme::Accent::default());
+        let rect = Rect::new(10, 10, 200, 32);
+        let paint = |search: bool, text: &str, focused: bool| {
+            let mut t = TextInput::new(text, 40, any_char);
+            t.search = search;
+            let mut f = Frame::default();
+            t.paint(&mut f, rect, focused, false, false, "Search", &theme, 96, &m);
+            f.ops
+        };
+        let underline = |ops: &[Op]| {
+            ops.iter()
+                .any(|o| matches!(o, Op::Rect { rect: r, .. } if r.y >= rect.bottom() - 2 && r.w >= rect.w - 4))
+        };
+        let placeholder_x = |ops: &[Op]| {
+            ops.iter()
+                .find_map(|o| match o {
+                    Op::Text(t) if t.text == "Search" => Some(t.rect.x),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let strokes = |ops: &[Op]| ops.iter().filter(|o| matches!(o, Op::Stroke { .. })).count();
+        let plain = paint(false, "", false);
+        let quiet = paint(true, "", false);
+        assert!(underline(&plain), "a normal box keeps its line");
+        assert_eq!(strokes(&plain), 0);
+        assert_eq!(placeholder_x(&quiet) - placeholder_x(&plain), 20);
+        assert!(!underline(&quiet), "empty and not focused: no line");
+        // Ring (radius 4.6, line 1.3) and handle (line 1.5) in text_secondary.
+        let widths: Vec<f32> = quiet
+            .iter()
+            .filter_map(|o| match o {
+                Op::Stroke { width, color, .. } if *color == theme.text_secondary => Some(*width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(widths, vec![1.3, 1.5]);
+        // Focused, or with text: the line is back.
+        assert!(underline(&paint(true, "", true)));
+        assert!(underline(&paint(true, "abc", false)));
+        assert_eq!(strokes(&paint(true, "abc", false)), 2);
     }
 }

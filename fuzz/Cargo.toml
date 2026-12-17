@@ -109,5 +109,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "ntp"
+path = "fuzz_targets/ntp.rs"
+test = false
+doc = false
+bench = false
+
 [patch.crates-io]
 libsqlite3-sys = { path = "../vendor/libsqlite3-sys" }

@@ -17,6 +17,8 @@ pub const FIREWALL_RULE_SYSLOG_UDP: &str = "NasLanManager-Syslog-UDP";
 pub const FIREWALL_RULE_SYSLOG_TCP: &str = "NasLanManager-Syslog-TCP";
 pub const FIREWALL_RULE_SNMP: &str = "NasLanManager-SNMP";
 pub const FIREWALL_RULE_WEBHOOK: &str = "NasLanManager-Webhook";
+/// The time server (UDP).
+pub const FIREWALL_RULE_NTP: &str = "NasLanManager-NTP";
 
 /// A receiver port that needs an inbound rule on the direct link.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +64,13 @@ pub fn listeners(cfg: &crate::config::AppConfig) -> Vec<Listener> {
         v.push(Listener {
             rule: FIREWALL_RULE_WEBHOOK,
             tcp: true,
+            port,
+        });
+    }
+    if let Some(port) = cfg.ntp_port() {
+        v.push(Listener {
+            rule: FIREWALL_RULE_NTP,
+            tcp: false,
             port,
         });
     }
@@ -675,6 +684,27 @@ mod tests {
             udp_port: Some(514),
         };
         assert!(s.describe(true).ends_with("UDP 514）"));
+    }
+
+    /// The time server is off by default and opens UDP 123 only while the link is managed.
+    #[test]
+    fn ntp_rule_follows_the_switch() {
+        let mut c = crate::config::AppConfig::default();
+        assert!(!c.ntp.enabled);
+        assert_eq!(c.ntp.port, 123);
+        c.ntp.enabled = true;
+        assert_eq!(c.ntp_port(), None, "link not managed");
+        c.network.mode = NetworkMode::ManagedOnly;
+        assert_eq!(c.ntp_port(), Some(123));
+        assert_eq!(
+            listeners(&c),
+            vec![Listener {
+                rule: FIREWALL_RULE_NTP,
+                tcp: false,
+                port: 123
+            }]
+        );
+        assert!(crate::net::ours(FIREWALL_RULE_NTP).is_ok());
     }
 
     #[test]

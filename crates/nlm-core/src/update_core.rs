@@ -17,8 +17,6 @@
 //! }
 //! ```
 
-#![allow(dead_code)] // notes / pub_date and the generic JSON variants are kept for diagnostics
-
 /// Every installer URL must start with this prefix (release assets of this repository only).
 pub const ALLOWED_URL_PREFIX: &str = "https://github.com/ppundsh/NasLanManager/releases/download/";
 /// Platform key inside `platforms`.

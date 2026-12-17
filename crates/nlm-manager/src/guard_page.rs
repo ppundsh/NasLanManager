@@ -89,7 +89,9 @@ struct Section {
 pub struct GuardPage {
     lang: Lang,
     form: Form<GField>,
-    data: Option<(AppConfig, GuardStatus)>,
+    /// The settings and status shown; `None` until loaded (the page then shows "loading";
+    /// "find a setting" lays it out with the defaults meanwhile).
+    pub(crate) data: Option<(AppConfig, GuardStatus)>,
     editing: bool,
     busy: bool,
     result: Option<Result<(), String>>,
@@ -485,6 +487,55 @@ impl GuardPage {
                 ],
             },
             Section {
+                title: tr(l, "時間服務（NTP）", "Time server (NTP)").into(),
+                rows: vec![
+                    row(
+                        tr(l, "時間服務", "Time server"),
+                        tr(l, "只在直連網卡回應；以下防護一律啟用。", "Answers on the direct link only; the protections below are always on."),
+                        Kind::Always,
+                        Control::Go(Target::Sub(SetSub::Ntp), on_off(l, c.ntp.enabled), c.ntp.enabled),
+                    ),
+                    row(
+                        tr(l, "防止放大攻擊", "No amplification"),
+                        tr(
+                            l,
+                            "只回應一般用戶端的時間查詢；管理查詢（mode 6／7，例如 monlist）一律不回應；回應不比請求大。",
+                            "Answers plain client time requests only; control queries (mode 6/7, such as monlist) get nothing; an answer is never larger than the request.",
+                        ),
+                        Kind::Always,
+                        Control::Fixed,
+                    ),
+                    row(
+                        tr(l, "只接受允許的傳送者", "Allowed senders only"),
+                        tr(l, "與其他接收器共用同一份清單，預設只有 NAS。", "The same list as the other receivers; by default only the NAS."),
+                        Kind::Always,
+                        Control::Fixed,
+                    ),
+                    row(
+                        tr(l, "每個來源的速率限制", "Rate limit per sender"),
+                        tr(l, "每個來源每分鐘最多回應 60 次，超過的直接丟棄。", "At most 60 answers a minute per sender; the rest are dropped."),
+                        Kind::Always,
+                        Control::Fixed,
+                    ),
+                    row(
+                        tr(l, "防火牆只開直連網卡", "Firewall on the direct link only"),
+                        tr(l, "UDP 123 只在直連網卡開放，其他網卡封鎖。", "UDP 123 is open on the direct link only and blocked on other adapters."),
+                        Kind::Always,
+                        Control::Fixed,
+                    ),
+                    row(
+                        tr(l, "時鐘未同步時告知 NAS", "Tell the NAS when the clock is not synchronized"),
+                        tr(
+                            l,
+                            "這台電腦兩天內沒有成功校時，回應會標示未同步，NAS 不會採用。",
+                            "If this PC has not synchronized in two days, answers say so and the NAS does not take the time.",
+                        ),
+                        Kind::Always,
+                        Control::Fixed,
+                    ),
+                ],
+            },
+            Section {
                 title: tr(l, "UPS 與 NAS", "UPS and NAS").into(),
                 rows: vec![
                     row(
@@ -567,7 +618,7 @@ impl FormPage for GuardPage {
         }
     }
 
-    fn modal(&self, panel: Rect, dpi: u32, _m: &dyn Measure) -> Option<Vec<El<GuardHit, GField>>> {
+    fn modal(&self, panel: Rect, dpi: u32, ms: &dyn Measure) -> Option<Vec<El<GuardHit, GField>>> {
         if !self.editing {
             return None;
         }
@@ -612,23 +663,22 @@ impl FormPage for GuardPage {
             ));
             y += s(28);
         }
-        let save = tr(l, "儲存", "Save");
-        let sw = s(100).max(save.chars().count() as i32 * s(14) + s(52));
-        // Save and Cancel centred under the content (doc §10).
-        let bx = x + (cw - sw - s(8) - s(100)) / 2;
-        v.push(El::Admin(
-            Rect::new(bx, y + s(8), sw, s(32)),
-            GuardHit::Save,
-            save.into(),
-            self.connected && !self.busy,
-        ));
-        v.push(El::Button(
-            Rect::new(bx + sw + s(8), y + s(8), s(100), s(32)),
-            GuardHit::Cancel,
-            tr(l, "取消", "Cancel").into(),
-            false,
-            !self.busy,
-        ));
+        // Save (primary, shield) and Cancel, centred under the content (Tor ui-design §6.5).
+        crate::form::dialog_buttons(
+            &mut v,
+            x,
+            y + s(8),
+            cw,
+            (
+                GuardHit::Save,
+                tr(l, "儲存", "Save"),
+                true,
+                self.connected && !self.busy,
+            ),
+            (GuardHit::Cancel, tr(l, "取消", "Cancel"), !self.busy),
+            dpi,
+            ms,
+        );
         end_dialog(&mut v, panel, y + s(56), dpi);
         Some(v)
     }
@@ -738,12 +788,10 @@ impl FormPage for GuardPage {
             dpi,
         );
         let label = tr(l, "重新整理", "Refresh");
-        let w = bw(ms, label, dpi);
-        v.push(El::Button(
-            Rect::new(x + cw - pad - w, y + s(18), w, s(30)),
+        v.push(El::Subtle(
+            crate::form::row_end_rect(x + cw, y + s(18) + s(15), label, dpi, ms),
             GuardHit::Refresh,
             label.into(),
-            false,
             self.connected,
         ));
         let mut by = hy;
@@ -796,12 +844,9 @@ impl FormPage for GuardPage {
                 let control_w = s(290);
                 let tw = cw - 2 * pad - control_w - s(12);
                 let name_w = ms.text_width(&r.name, Font::Body) + s(10);
-                v.push(El::Text(
-                    Rect::new(x + pad, ry + s(10), name_w.min(tw), s(22)),
-                    r.name.clone(),
-                    Font::Body,
-                    Tone::Primary,
-                ));
+                let name_r = Rect::new(x + pad, ry + s(10), name_w.min(tw), s(22));
+                crate::form::label(&r.name, name_r);
+                v.push(El::Text(name_r, r.name.clone(), Font::Body, Tone::Primary));
                 v.push(El::Text(
                     Rect::new(x + pad + name_w.min(tw) + s(6), ry + s(12), s(90), s(20)),
                     kind_text.into(),
@@ -833,7 +878,7 @@ impl FormPage for GuardPage {
                             if good { Tone::Primary } else { Tone::Caution },
                         ));
                         v.push(El::Toggle(
-                            Rect::new(x + cw - pad - s(40), ry + s(20), s(40), s(20)),
+                            crate::form::toggle_rect(x + cw, ry + s(30), dpi),
                             GuardHit::Toggle(item),
                             on,
                             !busy_or_off,
@@ -848,11 +893,10 @@ impl FormPage for GuardPage {
                             Font::Caption,
                             Tone::Primary,
                         ));
-                        v.push(El::Button(
-                            Rect::new(x + cw - pad - w, ry + s(14), w, s(30)),
+                        v.push(El::Subtle(
+                            crate::form::row_end_rect(x + cw, ry + s(14) + s(15), label, dpi, ms),
                             GuardHit::EditLimits,
                             label.into(),
-                            false,
                             !busy_or_off,
                         ));
                     }
@@ -866,11 +910,10 @@ impl FormPage for GuardPage {
                             Font::Caption,
                             if good { Tone::Primary } else { Tone::Caution },
                         ));
-                        v.push(El::Button(
-                            Rect::new(x + cw - pad - w, ry + s(14), w, s(30)),
+                        v.push(El::Subtle(
+                            crate::form::row_end_rect(x + cw, ry + s(14) + s(15), label, dpi, ms),
                             GuardHit::Go(t),
                             label.into(),
-                            false,
                             true,
                         ));
                     }
@@ -905,7 +948,7 @@ mod tests {
         assert_eq!(toggles, 6);
         assert!(els
             .iter()
-            .any(|e| matches!(e, El::Button(_, GuardHit::Go(Target::Network), ..))));
+            .any(|e| matches!(e, El::Subtle(_, GuardHit::Go(Target::Network), ..))));
         // A switch saves at once (UAC), with the other settings unchanged.
         p.click(GuardHit::Toggle(Item::ArpPin));
         match p.cmds.last() {
@@ -932,6 +975,35 @@ mod tests {
         ));
         p.click(GuardHit::Go(Target::Sub(SetSub::Smtp)));
         assert_eq!(p.goto, Some(Target::Sub(SetSub::Smtp)));
+    }
+
+    /// The time server's protections are listed read-only (always on), with a link to its
+    /// settings showing whether it is on.
+    #[test]
+    fn time_server_section() {
+        let p = GuardPage::new(Lang::Zh);
+        let mut c = AppConfig::default();
+        let secs = p.sections(&c, &GuardStatus::default());
+        let ntp = secs.iter().find(|s| s.title.contains("NTP")).expect("an NTP section");
+        let fixed = ntp.rows.iter().filter(|r| matches!(r.control, Control::Fixed)).count();
+        assert!(fixed >= 4, "{fixed}");
+        assert!(ntp.rows.iter().all(|r| matches!(r.kind, Kind::Always)));
+        assert!(ntp.rows.iter().any(|r| r.name.contains("放大")));
+        assert!(ntp.rows.iter().any(|r| r.name.contains("未同步")));
+        let link = |secs: &[Section]| {
+            secs.iter().find(|s| s.title.contains("NTP")).and_then(|s| {
+                s.rows.iter().find_map(|r| match &r.control {
+                    Control::Go(Target::Sub(SetSub::Ntp), v, on) => Some((v.clone(), *on)),
+                    _ => None,
+                })
+            })
+        };
+        assert_eq!(link(&secs), Some(("關閉".to_string(), false)));
+        c.ntp.enabled = true;
+        assert_eq!(
+            link(&p.sections(&c, &GuardStatus::default())),
+            Some(("開啟".to_string(), true))
+        );
     }
 }
 

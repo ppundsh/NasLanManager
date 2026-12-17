@@ -29,6 +29,8 @@ const REPORT_EVERY_SECS: i64 = 3600;
 const REPORTS_PER_HOUR: u32 = 20;
 /// Senders remembered for the throttle at most.
 const REPORTED_MAX: usize = 4096;
+/// Refusals logged per receiver and minute (the rest are counted, see Guard::log_allowed).
+const LOG_PER_MINUTE: u32 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -200,6 +202,10 @@ pub struct Guard {
     /// serious refusals have a budget of their own, so a flood of minor ones (spoofed
     /// senders) cannot hide them (docs/security-review.zh-TW.md L3).
     budget: Mutex<(i64, u32, u32)>,
+    /// receiver → (minute start, lines logged in it, lines left out) for [`LOG_PER_MINUTE`].
+    log_gate: Mutex<HashMap<&'static str, (i64, u32, u64)>>,
+    /// receiver → last status event (ms), see [`Guard::status_due`].
+    status_sent: Mutex<HashMap<&'static str, i64>>,
 }
 
 impl Guard {
@@ -315,10 +321,46 @@ impl Guard {
         true
     }
 
-    /// Logs a refusal and, throttled, reports it in the notification center.
+    /// Whether a refusal may be logged now: at most [`LOG_PER_MINUTE`] lines per receiver
+    /// and minute. The second value is how many the previous minute left out (logged once
+    /// with the first line of the next minute).
+    pub fn log_allowed(&self, receiver: &'static str, now: i64) -> (bool, u64) {
+        let minute = now - now.rem_euclid(60);
+        let mut g = self.log_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let e = g.entry(receiver).or_insert((minute, 0, 0));
+        let mut left_out = 0;
+        if e.0 != minute {
+            left_out = e.2;
+            *e = (minute, 0, 0);
+        }
+        if e.1 < LOG_PER_MINUTE {
+            e.1 += 1;
+            (true, left_out)
+        } else {
+            e.2 += 1;
+            (false, left_out)
+        }
+    }
+
+    /// Whether a receiver's status may be pushed to the control center now (at most once a
+    /// second): a flood of refusals must not become a flood of events.
+    pub fn status_due(&self, receiver: &'static str, now_ms: i64) -> bool {
+        let mut s = self.status_sent.lock().unwrap_or_else(|p| p.into_inner());
+        let due = s.get(receiver).is_none_or(|t| now_ms - *t >= 1000);
+        if due {
+            s.insert(receiver, now_ms);
+        }
+        due
+    }
+
+    /// Logs a refusal (budgeted) and, throttled, reports it in the notification center.
     pub async fn report(&self, app: &App, receiver: &'static str, peer: IpAddr, v: &Verdict) {
-        warn!("{receiver}: refused {peer}: {v:?}");
         let t = now();
+        match self.log_allowed(receiver, t) {
+            (true, 0) => warn!("{receiver}: refused {peer}: {v:?}"),
+            (true, n) => warn!("{receiver}: refused {peer}: {v:?} ({n} more refusals in the last minute not logged)"),
+            (false, _) => {}
+        }
         if !self.should_report(peer, receiver, v, t) {
             return;
         }
@@ -372,6 +414,31 @@ mod tests {
     }
 
     const NAS: &str = "192.168.137.92";
+
+    /// A flood of refused datagrams (spoofed senders) writes a bounded number of log lines
+    /// per receiver and minute, then one line with how many were left out; it cannot rotate
+    /// the service log away.
+    #[test]
+    fn refusal_logging_is_budgeted() {
+        let g = Guard::default();
+        let logged = (0..1000).filter(|_| g.log_allowed("SNMP", 60).0).count();
+        assert_eq!(logged, LOG_PER_MINUTE as usize);
+        // Another receiver has its own budget.
+        assert!(g.log_allowed("Syslog", 60).0);
+        // The next minute: allowed again, with the count left out of the last one.
+        assert_eq!(g.log_allowed("SNMP", 120), (true, 1000 - LOG_PER_MINUTE as u64));
+        assert_eq!(g.log_allowed("SNMP", 121), (true, 0));
+    }
+
+    /// Status pushed to the control center at most once a second per receiver.
+    #[test]
+    fn refusal_status_events_are_throttled() {
+        let g = Guard::default();
+        assert!(g.status_due("SNMP", 10_000));
+        assert!(!g.status_due("SNMP", 10_500));
+        assert!(g.status_due("Syslog", 10_500));
+        assert!(g.status_due("SNMP", 11_000));
+    }
 
     #[test]
     fn defaults_only_the_nas_with_its_mac() {

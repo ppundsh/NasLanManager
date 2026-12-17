@@ -105,6 +105,35 @@ UI 與本報告都會標明每項防護屬於「阻擋」還是「只能偵測�
 - 更新：minisign 簽章加上維護者 YubiKey 核准；只接受較新版本；檔案大小上限。
 - 網路設定變更全部透過 Win32 API，沒有任何 shell 指令，所以設定值無法造成指令注入。
 
+### 3.2 第三輪（2026-12-17，分支 `fix/review-hardening`，待 Windows 驗證）
+
+| # | 問題 | 處置 |
+|---|---|---|
+| S1 | `nlm-cli network apply-config`：核對 `--sha256` 的位元組與實際讀出轉發祕密的位元組是兩次讀檔（TOCTOU，可在核對後換掉檔案） | 祕密改從同一份已核對的位元組解析（`forward_secrets_in`）；`ups run` 也檢查指令名稱 |
+| S2 | `httpc::dechunk`：chunk 長度相加可溢位（惡意轉發目標回應） | `checked_add`，長度以剩餘資料為上限；fuzz 種子 |
+| S3 | DHCP DECLINE：任何裝置都能讓任一位址進入 probation（耗竭） | 只有允許的 MAC、且確實持有該位址租約時才接受 |
+| S4 | UPS 指令名稱未限制字元（NUT 協定注入換行） | `nlm_core::ups::is_command_name`（`[A-Za-z0-9._-]+`），控制中心、CLI、服務三處檢查 |
+| S5 | `smtpc`（轉發郵件）沒有整體逾時，回應行數無上限 | 整個工作階段 120 秒、多行回應至多 128 行 |
+| S6 | NAS XML 擷取為二次方時間；硬碟筆數無上限 | 單次線性掃描（`first_block`、`blocks_max`）；最多 64 顆 |
+| S7 | SNMPv3 重送快取與時間窗狀態只在記憶體，服務重啟後可重送舊封包 | 存加密庫 `state.snmp.replay`，重啟後沿用 |
+| S8 | 被拒絕的來源先寫日誌再節流，洪水可灌爆 service.log；狀態廣播無節流 | 先節流再寫日誌（`log_allowed`）；狀態廣播節流（`status_due`） |
+| S9 | 正式服務也讀 `NLM_DATA_DIR` 環境變數（可改資料夾位置） | 只在開發模式（`--console`）採用 |
+| S10 | 非管理員的對外測試可指向本機（loopback）服務；安裝資料夾擁有者未固定；資料夾先鎖權限再檢查重新分析點 | 非管理員請求拒絕指向本機（`targets_this_pc`）；`INSTALL_DIR_SDDL` 加 `O:BA`、`protect_dir` 設擁有者；先檢查重新分析點（`has_reparse_point`）再 `lock_down` |
+
+獨立審查（同日，未參與實作）另外發現並已修正：
+- **Q1**：通知中心「封存／刪除篩選結果」沿用了「未讀在前」排序，卻以 id 分頁 → 超過 1,000 筆未讀時漏掉較新的已讀通知、少於時重複。改為分頁一律依 id（`matching_ids`）。
+- **S1′**：loopback 檢查只認得標準寫法；Windows 解析器接受 `127.1`、`2130706433`、`0x7f000001`、前導零與 `::ffff:127.0.0.1`。非標準的數字主機一律拒絕、IPv6 先轉成標準形式。只經 DNS 解析到 loopback 的名稱仍不在檢查範圍（殘餘風險）。
+- **S2′**：`--dir` 接受「含 nlm-service.exe 的任何資料夾」，資料夾權限重設後，其他檔案（例如預先放好的 DLL）仍保留原擁有者，SYSTEM 服務會從自己的資料夾載入 DLL。改為只要有本軟體以外的檔案就拒絕。
+- **S3′**：S7 讓 SNMPv3 狀態跨重新啟動保存後，NAS 重設造成 engineBoots 倒退會被永久拒絕。v3 使用者或密碼變更時重來，另有管理員 `nlm-cli snmp v3 reset`。
+- **U1**：「清除 UPS 校正」只刪除資料，下次啟動又從歷史學回舊電池的值。改存「此時間以前不學」。
+- **N1**：`ntp::unix` 對 1968–1970 的時間戳記會減法溢位（惡意 NTP 伺服器回應 `nlm-cli ntp query`）。改為回傳 None。
+- **N3**：沒有檢查接收器之間的埠號重複（例如 NTP 設為 67 會讓 DHCP 綁不到）。存設定時拒絕。
+- **U2**（正確性）：低電量旗標（LB）加中斷被當成「UPS 已耗盡」；NUT 本來就在 LB 關機，所以學到的時間偏短。改為電量 ≤ 10% 才算。
+
+同批新增的對外介面：
+- **NTP 伺服器**（`nlm-service/src/ntp.rs`、`nlm_core::ntp`）：只回應 mode 3（用戶端）、版本 1–4、長度 48–68 bytes 的請求，回應固定 48 bytes（不大於請求，不能當放大器；mode 6／7 一律不回）。白名單（與其他接收器共用的 `senders`）、每來源每分鐘 60 則、追蹤來源上限 256。只綁主機位址的 UDP 123（不獨佔，W32Time 仍可綁萬用位址），防火牆規則 `NasLanManager-NTP` 限定該網卡。refid `LOCL`；同步狀態依 Windows 時間服務：每分鐘讀 `w32tm /query /status`（`nlm_core::ntp::clock_from_w32tm` 以位置讀前兩行，不依語系），W32Time 停止時（需要時才啟動）改讀系統記錄最新的 Time-Service 事件（`wevtutil`，35／37 且 2 天內才算已同步，36／47／129／134 失敗事件較新則否），已同步時 stratum＝來源＋1（最多 15），未執行、無來源（Local CMOS Clock）、讀取失敗或逾時（5 秒）一律回 LI 3＋stratum 16，NAS 不會採用。模糊測試目標 `ntp`（共 13 個）。
+- **UPS 剩餘時間校正**：只讀歷史資料；自動關機改用「NUT 回報」與「依實際放電學到的估計」兩者中較短者，所以校正只會讓關機提早，不會延後。清除校正需要系統管理員（`ResetUpsCalibration`）。
+
 ---
 
 ## 4. 相依套件與同類 CVE
@@ -197,6 +226,10 @@ ARP 綁定建立的鄰居項目沒有名稱，所以服務把清單記在 `guard
 - **允許清單內的 NAS 本身**：遭劫持的 NAS 仍能送任意通知內容（受速率限制），也能讓自己的接收連線占滿名額（只影響它自己的通知）。
 - **舊式 TLS**：預設允許（QTS 4.3 需要），沒有前向保密。NAS 升級後建議關閉。
 - **新增的網卡**：在下次服務啟動或套用網路設定之前，新網卡不在「其他網卡封鎖」規則內。
+- **NAS 憑證驗證預設關閉**（`nas.verify_tls = false`）：QNAP 出廠是自簽憑證，預設開啟會讓現有設定失效。只在直連網段內連線；需要時可在 NAS 連線設定開啟（開啟後會清除已存帳密，見 F 系列）。
+- **NUT 是明文協定**：UPS 帳密與狀態在直連網段以明文傳送（NUT 3493 埠；QNAP 的網路 UPS 不支援 STARTTLS）。
+- **NTP 回報的同步狀態**：2026-12-17 起依 W32Time 回報（見上）。W32Time 顯示已同步但實際偏差大時仍會被採用；`w32tm` 每分鐘以 LocalSystem 執行一次（固定 `%SystemRoot%\System32\w32tm.exe`、無視窗、5 秒上限）。
+- **NTP 與 W32Time**：兩者都綁 UDP 123（本軟體綁主機位址、W32Time 綁萬用位址）；在 Windows 實機確認共存之前，NTP 預設關閉。
 - **模糊測試的平台**：在 Linux 執行，Windows 專用的程式路徑（命名管道、Win32 API）依靠人工審查與 wincheck（clippy）。F2、F12 的 Windows 行為需要在實機上確認：
   - 服務啟動後 `logs\service.log` 沒有「data folder」錯誤，也沒有出現 `NasLanManager.untrusted-*` 資料夾（出現代表原資料夾含連結，已被移開）。
   - 控制中心能正常連線（H1 改了管道權限與用戶端開啟方式）。
@@ -212,7 +245,7 @@ cargo test --workspace                     # 包含所有回歸與對抗性測�
 cargo deny check                           # 授權、來源、禁用套件、RustSec（deny.toml）
 cargo audit                                # RustSec（例外見 .cargo/audit.toml）
 python3 scripts/sbom.py                    # 相依變動後重新產生 SBOM（測試會提醒）
-cd fuzz && ./run.sh 240                    # 12 個模糊測試目標，各 240 秒（需要 cargo-fuzz）
+cd fuzz && ./run.sh 240                    # 13 個模糊測試目標，各 240 秒（需要 cargo-fuzz）
 nlm-cli sbom > sbom.cdx.json               # CycloneDX，可交給其他 CVE 掃描工具
 ```
 

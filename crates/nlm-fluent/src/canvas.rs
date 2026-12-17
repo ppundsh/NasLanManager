@@ -279,16 +279,35 @@ impl<'a> Canvas<'a> {
             (maxy - miny) as i32 + 1,
         );
         let Some(c) = rc.intersect(&self.clip) else { return };
+        // Each pixel takes the coverage of its nearest segment and is blended once (joints
+        // are not darkened). Each segment is measured only inside its own box, so a chart
+        // line with thousands of segments costs about its length, not segments × box
+        // (2026-12-17: a 30-day UPS chart took seconds a frame).
+        let mut cov = vec![0f32; (c.w * c.h) as usize];
+        for s in points.windows(2) {
+            let (ax, ay, bx, by) = (s[0].0, s[0].1, s[1].0, s[1].1);
+            let sx0 = ((ax.min(bx) - half - 1.0) as i32).max(c.x);
+            let sx1 = ((ax.max(bx) + half + 1.0) as i32 + 1).min(c.right());
+            let sy0 = ((ay.min(by) - half - 1.0) as i32).max(c.y);
+            let sy1 = ((ay.max(by) + half + 1.0) as i32 + 1).min(c.bottom());
+            for y in sy0..sy1 {
+                let row = ((y - c.y) * c.w) as usize;
+                for x in sx0..sx1 {
+                    let d = sd_segment(x as f32 + 0.5, y as f32 + 0.5, ax, ay, bx, by);
+                    let v = (half + 0.5 - d).clamp(0.0, 1.0);
+                    let slot = &mut cov[row + (x - c.x) as usize];
+                    if v > *slot {
+                        *slot = v;
+                    }
+                }
+            }
+        }
         for y in c.y..c.bottom() {
+            let row = ((y - c.y) * c.w) as usize;
             for x in c.x..c.right() {
-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                let d = points
-                    .windows(2)
-                    .map(|s| sd_segment(px, py, s[0].0, s[0].1, s[1].0, s[1].1))
-                    .fold(f32::MAX, f32::min);
-                let cov = (half + 0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend(x, y, premul(color, alpha * cov));
+                let v = cov[row + (x - c.x) as usize];
+                if v > 0.0 {
+                    self.blend(x, y, premul(color, alpha * v));
                 }
             }
         }
@@ -405,6 +424,75 @@ impl<'a> Canvas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The old stroke: every pixel of the whole line's box against every segment.
+    fn stroke_reference(c: &mut Canvas, points: &[(f32, f32)], width: f32, color: Rgb, alpha: f32) {
+        let half = width / 2.0;
+        let minx = points.iter().map(|p| p.0).fold(f32::MAX, f32::min) - half - 1.0;
+        let maxx = points.iter().map(|p| p.0).fold(f32::MIN, f32::max) + half + 1.0;
+        let miny = points.iter().map(|p| p.1).fold(f32::MAX, f32::min) - half - 1.0;
+        let maxy = points.iter().map(|p| p.1).fold(f32::MIN, f32::max) + half + 1.0;
+        let rc = Rect::new(
+            minx as i32,
+            miny as i32,
+            (maxx - minx) as i32 + 1,
+            (maxy - miny) as i32 + 1,
+        );
+        let Some(r) = rc.intersect(&c.clip) else { return };
+        for y in r.y..r.bottom() {
+            for x in r.x..r.right() {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let d = points
+                    .windows(2)
+                    .map(|s| sd_segment(px, py, s[0].0, s[0].1, s[1].0, s[1].1))
+                    .fold(f32::MAX, f32::min);
+                let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    c.blend(x, y, premul(color, alpha * cov));
+                }
+            }
+        }
+    }
+
+    fn zigzag(n: usize, w: f32, h: f32) -> Vec<(f32, f32)> {
+        let mut x: u32 = 0x1234_5678;
+        (0..n)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (
+                    5.0 + i as f32 * (w - 10.0) / n as f32,
+                    5.0 + (x % 1000) as f32 / 1000.0 * (h - 10.0),
+                )
+            })
+            .collect()
+    }
+
+    /// A long chart line (30 days, thousands of segments) draws exactly as before: each
+    /// pixel takes the coverage of its nearest segment, blended once.
+    #[test]
+    fn stroke_matches_the_reference() {
+        for (n, width) in [(2, 2.0), (5, 1.5), (300, 2.0), (1200, 1.0)] {
+            let pts = zigzag(n, 300.0, 80.0);
+            let (mut a, mut b) = (vec![0u32; 300 * 80], vec![0u32; 300 * 80]);
+            Canvas::new(300, 80, &mut a).stroke(&pts, width, 0x3366cc, 0.9);
+            stroke_reference(&mut Canvas::new(300, 80, &mut b), &pts, width, 0x3366cc, 0.9);
+            let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            assert_eq!(diff, 0, "{n} points");
+        }
+    }
+
+    /// Cost grows with the line's length, not with segments × box: 2400 segments across a
+    /// 1000 × 200 chart stay fast (the old way took seconds in a debug build).
+    #[test]
+    fn long_strokes_are_fast() {
+        let pts = zigzag(2400, 1000.0, 200.0);
+        let mut buf = vec![0u32; 1000 * 200];
+        let t = std::time::Instant::now();
+        Canvas::new(1000, 200, &mut buf).stroke(&pts, 2.0, 0x3366cc, 1.0);
+        assert!(t.elapsed() < std::time::Duration::from_millis(400), "{:?}", t.elapsed());
+    }
 
     fn alpha(p: u32) -> u32 {
         p >> 24

@@ -261,9 +261,40 @@ pub struct Replay {
     /// engine ID → (latest boots, latest time, local time it was seen).
     engines: HashMap<Vec<u8>, (u32, u32, i64)>,
     seen: VecDeque<(i64, [u8; 12])>,
+    /// Fingerprint of the v3 user the state belongs to (see [`Replay::follow`]).
+    user: String,
+}
+
+/// Identifies a v3 user and its keys without storing them.
+fn user_fingerprint(u: &V3User) -> String {
+    let mut b = Vec::new();
+    for part in [
+        u.user.as_bytes(),
+        format!("{:?}/{:?}", u.auth, u.privacy).as_bytes(),
+        &u.auth_ku,
+        &u.priv_ku,
+    ] {
+        b.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        b.extend_from_slice(part);
+    }
+    nlm_core::update_core::hex(&nlm_core::update_core::sha256(&b)[..16])
 }
 
 impl Replay {
+    /// Starts over when the v3 user or its passwords changed (true then): a sender whose
+    /// engine boots went back is otherwise refused for good, as the state survives restarts.
+    pub fn follow(&mut self, u: &V3User) -> bool {
+        let fp = user_fingerprint(u);
+        if self.user == fp {
+            return false;
+        }
+        *self = Self {
+            user: fp,
+            ..Self::default()
+        };
+        true
+    }
+
     fn check(&mut self, engine: &[u8], boots: u32, time: u32, digest: &[u8], now: i64) -> Result<(), Refusal> {
         if boots >= i32::MAX as u32 {
             return Err(Refusal::NotInTimeWindow);
@@ -281,6 +312,66 @@ impl Replay {
             return Err(Refusal::Replayed);
         }
         Ok(())
+    }
+
+    /// The state as JSON, kept in the encrypted store so a restart does not forget it
+    /// (otherwise any captured trap of any age would be accepted once after a restart).
+    pub fn save(&self) -> Vec<u8> {
+        use nlm_core::update_core::hex;
+        let engines: Vec<_> = self
+            .engines
+            .iter()
+            .map(|(id, (b, t, at))| serde_json::json!([hex(id), b, t, at]))
+            .collect();
+        let seen: Vec<_> = self
+            .seen
+            .iter()
+            .map(|(at, d)| serde_json::json!([at, hex(d)]))
+            .collect();
+        serde_json::json!({ "user": self.user, "engines": engines, "seen": seen })
+            .to_string()
+            .into_bytes()
+    }
+
+    /// The state saved by [`Replay::save`]; anything unreadable counts as nothing known.
+    pub fn load(bytes: &[u8], now: i64) -> Self {
+        fn unhex(s: &str) -> Option<Vec<u8>> {
+            if !s.len().is_multiple_of(2) || s.len() > 128 {
+                return None;
+            }
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+                .collect()
+        }
+        let mut r = Self::default();
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return r;
+        };
+        r.user = v["user"].as_str().unwrap_or_default().chars().take(64).collect();
+        for e in v["engines"].as_array().into_iter().flatten().take(ENGINES_MAX) {
+            let (Some(id), Some(b), Some(t), Some(at)) = (
+                e[0].as_str().and_then(unhex),
+                e[1].as_u64().and_then(|x| u32::try_from(x).ok()),
+                e[2].as_u64().and_then(|x| u32::try_from(x).ok()),
+                e[3].as_i64(),
+            ) else {
+                continue;
+            };
+            r.engines.insert(id, (b, t, at));
+        }
+        for s in v["seen"].as_array().into_iter().flatten().take(SEEN_MAX) {
+            let (Some(at), Some(d)) = (
+                s[0].as_i64(),
+                s[1].as_str().and_then(unhex).and_then(|d| <[u8; 12]>::try_from(d).ok()),
+            ) else {
+                continue;
+            };
+            if at >= now - SEEN_SECS {
+                r.seen.push_back((at, d));
+            }
+        }
+        r
     }
 
     /// After the message was fully accepted.
@@ -313,6 +404,8 @@ pub struct LocalEngine {
 
 const SECRET_ENGINE_ID: &str = "snmp.engine.id";
 const SECRET_ENGINE_BOOTS: &str = "snmp.engine.boots";
+/// [`Replay`] state of the SNMPv3 senders.
+const SECRET_REPLAY: &str = "state.snmp.replay";
 
 impl LocalEngine {
     pub fn new(id: Vec<u8>, boots: u32, now: i64) -> Self {
@@ -558,9 +651,18 @@ pub struct SnmpHandle {
     guard: Arc<Guard>,
     access: Arc<Mutex<Access>>,
     rate: Arc<Mutex<(i64, u32)>>,
+    /// Set by an administrator: forget the SNMPv3 senders' boots / time (taken at the next
+    /// v3 message).
+    reset_replay: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SnmpHandle {
+    /// Forget what is known about SNMPv3 senders (a NAS whose engine boots went back after a
+    /// reset is refused until then).
+    pub fn reset_replay(&self) {
+        self.reset_replay.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn status(&self) -> SyslogStatus {
         self.status.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -576,6 +678,22 @@ impl SnmpHandle {
         }
         r.1 += 1;
         r.1 <= RATE_PER_MINUTE
+    }
+}
+
+/// As [`update`], for counters a flood can drive (refused, filtered, rate limited): the
+/// status changes every time, the event goes out at most once a second.
+fn count(app: &App, h: &SnmpHandle, f: impl FnOnce(&mut SyslogStatus)) {
+    let st = {
+        let mut st = h.status.lock().unwrap_or_else(|p| p.into_inner());
+        f(&mut st);
+        st.clone()
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    if h.guard.status_due("SNMP", now_ms) {
+        let _ = app.event_sender().send(Event::Snmp(st));
     }
 }
 
@@ -791,7 +909,7 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> SnmpHandle {
 }
 
 async fn refuse(app: &Arc<App>, h: &SnmpHandle, peer: IpAddr, v: Verdict) {
-    update(app, h, |s| {
+    count(app, h, |s| {
         s.refused += 1;
         s.last_refused = Some(format!("{peer}: {}", v.describe()));
     });
@@ -800,8 +918,10 @@ async fn refuse(app: &Arc<App>, h: &SnmpHandle, peer: IpAddr, v: Verdict) {
 
 /// A refusal that is not worth a notification (counted, logged).
 async fn refuse_text(app: &Arc<App>, h: &SnmpHandle, peer: SocketAddr, why: &str) {
-    info!("snmp: {peer}: {why}");
-    update(app, h, |s| {
+    if h.guard.log_allowed("SNMP", now()).0 {
+        info!("snmp: {peer}: {why}");
+    }
+    count(app, h, |s| {
         s.refused += 1;
         s.last_refused = Some(format!("{}: {why}", peer.ip()));
     });
@@ -809,7 +929,11 @@ async fn refuse_text(app: &Arc<App>, h: &SnmpHandle, peer: SocketAddr, why: &str
 
 async fn recv_loop(app: Arc<App>, h: SnmpHandle, sock: UdpSocket, live: Live) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
-    let mut replay = Replay::default();
+    // Kept across restarts and rebinds (docs/security-review.zh-TW.md, 2026-12 review).
+    let mut replay = app
+        .secret(SECRET_REPLAY)
+        .map(|b| Replay::load(&b, now()))
+        .unwrap_or_default();
     let mut engine = LocalEngine::load(&app, now());
     loop {
         let (n, peer) = match sock.recv_from(&mut buf).await {
@@ -837,6 +961,15 @@ async fn recv_loop(app: Arc<App>, h: SnmpHandle, sock: UdpSocket, live: Live) {
                     refuse_text(&app, &h, peer, "SNMPv3 is not enabled (no v3 user in the settings)").await;
                     continue;
                 };
+                // New credentials, or an administrator's reset: senders' times are learned again.
+                let reset = h.reset_replay.swap(false, std::sync::atomic::Ordering::SeqCst);
+                if reset {
+                    replay = Replay::default();
+                }
+                if replay.follow(&u) || reset {
+                    info!("snmp: v3 sender state starts over");
+                    let _ = app.set_secret(SECRET_REPLAY, Some(&replay.save()));
+                }
                 // Engine-discovery probe: answered (or ignored), never warned about.
                 let mut probe: Option<Option<Vec<u8>>> = None;
                 {
@@ -882,6 +1015,7 @@ async fn recv_loop(app: Arc<App>, h: SnmpHandle, sock: UdpSocket, live: Live) {
                 }
                 match got {
                     Ok(trap) => {
+                        let _ = app.set_secret(SECRET_REPLAY, Some(&replay.save()));
                         let engine = trap.engine.as_deref().map(hex);
                         update(&app, &h, |s| {
                             if let Some(v) = s.v3.as_mut() {
@@ -959,11 +1093,11 @@ async fn recv_loop(app: Arc<App>, h: SnmpHandle, sock: UdpSocket, live: Live) {
         }
         let note = to_notification(&trap, peer.ip(), t);
         if note.severity < min {
-            update(&app, &h, |s| s.filtered += 1);
+            count(&app, &h, |s| s.filtered += 1);
             continue;
         }
         if !h.allow(t) {
-            update(&app, &h, |s| s.rate_limited += 1);
+            count(&app, &h, |s| s.rate_limited += 1);
             continue;
         }
         match app.ingest(note).await {
@@ -1178,6 +1312,59 @@ mod tests {
         assert!(r.is_err());
     }
 
+    /// The replay state survives a restart of the receiver (service restart, rebind): a
+    /// captured trap is refused afterwards, as an exact replay and when it is out of date.
+    #[test]
+    fn v3_replay_state_survives_a_restart() {
+        use AuthProtocol::*;
+        use PrivProtocol::Des;
+        let now = 1_000_000;
+        let user = v3_user(Md5, Des);
+        let mut r = Replay::default();
+        let captured = v3_trap(Md5, Des, "authpass1", "privpass1", 500, "Disk 2 failed");
+        assert!(receive_v3(&captured, &user, &mut r, now).is_ok());
+        let later = v3_trap(Md5, Des, "authpass1", "privpass1", 900, "x");
+        assert!(receive_v3(&later, &user, &mut r, now + 400).is_ok());
+        let saved = r.save();
+
+        // Restart: the exact datagram again, shortly after.
+        let mut fresh = Replay::load(&saved, now + 410);
+        assert_eq!(
+            receive_v3(&later, &user, &mut fresh, now + 410).err(),
+            Some(Refusal::Replayed)
+        );
+        // An old capture (engine time 500, now ~910) is out of the window.
+        let mut fresh = Replay::load(&saved, now + 410);
+        assert_eq!(
+            receive_v3(&captured, &user, &mut fresh, now + 410).err(),
+            Some(Refusal::NotInTimeWindow)
+        );
+        // Damaged state is ignored (as before: nothing known).
+        assert!(Replay::load(b"\xff not json", now).engines.is_empty());
+    }
+
+    /// A NAS whose engine boots went back (reset, firmware update) would be refused for good
+    /// now that the state survives a restart: changing the v3 user or its passwords starts
+    /// over, and so does an administrator's reset.
+    #[test]
+    fn v3_state_starts_over_for_new_credentials() {
+        use AuthProtocol::*;
+        use PrivProtocol::Des;
+        let now = 1_000_000;
+        let user = v3_user(Md5, Des);
+        let mut r = Replay::default();
+        assert!(r.follow(&user), "first use takes the user");
+        let t = v3_trap(Md5, Des, "authpass1", "privpass1", 900, "x");
+        assert!(receive_v3(&t, &user, &mut r, now).is_ok());
+        let mut kept = Replay::load(&r.save(), now + 1);
+        assert!(!kept.follow(&user), "same user: state kept");
+        assert!(!kept.engines.is_empty());
+        let mut other = user.clone();
+        other.auth_ku[0] ^= 1;
+        assert!(kept.follow(&other), "a new password starts over");
+        assert!(kept.engines.is_empty() && kept.seen.is_empty());
+    }
+
     #[test]
     fn v3_checks() {
         use AuthProtocol::*;
@@ -1328,7 +1515,7 @@ mod tests {
         }
         let st = h.status();
         assert_eq!((st.received, st.refused), (2, 2), "{st:?}");
-        assert!(st.last_refused.unwrap().contains("重送"));
+        assert!(st.last_refused.as_deref().unwrap_or("").contains("重送"), "{st:?}");
         let Response::Notifications(list) = app.handle(Request::List(Default::default()), false).await else {
             panic!()
         };

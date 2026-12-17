@@ -102,6 +102,8 @@ pub enum Request {
     SnmpStatus,
     /// State of the webhook receiver.
     WebhookStatus,
+    /// State of the time server (NTP).
+    NtpStatus,
     /// Delivery counts of the forwarding channels.
     ForwardStatus,
     /// UPS state (NUT).
@@ -140,6 +142,12 @@ pub enum Request {
     },
     /// Cancel the low-battery countdown (any interactive user: it only keeps the PC on).
     CancelShutdown,
+    /// Forget the runtime learned from discharges (new battery). Administrators only: it
+    /// changes when the PC shuts down.
+    ResetUpsCalibration,
+    /// Forget the SNMPv3 senders' engine boots / time and seen digests (a NAS reset made its
+    /// boots go back). Administrators only: it reopens the replay window once.
+    ResetSnmpState,
     /// Store (Some) or clear (None) the NUT password. Administrators only.
     SetUpsPassword(Option<String>),
     /// Latest release of the configured repository.
@@ -206,6 +214,61 @@ impl Request {
     /// (administrator) client; everything about reading and managing notifications does not.
     /// Requests that make the service contact another machine, which any local user may ask
     /// for: rate-limited for non-administrators (docs/security-review.zh-TW.md L2).
+    /// Whether an outbound request (a test or a search) names this PC itself (loopback,
+    /// "localhost", the unspecified address). Refused for non-administrators: the service
+    /// runs as SYSTEM and must not be a way to reach local-only services. Non-canonical
+    /// numeric hosts are refused too. Names that only resolve to loopback through DNS are not
+    /// caught here.
+    pub fn targets_this_pc(&self) -> bool {
+        fn host_of(url: &str) -> &str {
+            let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+            let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let auth = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+            if let Some(v6) = auth.strip_prefix('[') {
+                return v6.split(']').next().unwrap_or("");
+            }
+            auth.rsplit_once(':').map_or(auth, |(h, _)| h)
+        }
+        fn local(host: &str) -> bool {
+            let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if h == "localhost" || h.ends_with(".localhost") {
+                return true;
+            }
+            match h.parse::<std::net::IpAddr>() {
+                Ok(ip) => {
+                    let ip = ip.to_canonical();
+                    ip.is_loopback() || ip.is_unspecified()
+                }
+                // Not a canonical address but number-like ("127.1", "2130706433",
+                // "0x7f000001", "127.00.0.1"): the Windows resolver reads these as IPv4
+                // addresses, so they are refused rather than guessed at.
+                Err(_) => {
+                    h.starts_with(|c: char| c.is_ascii_digit())
+                        && h.split('.').all(|p| {
+                            !p.is_empty()
+                                && (p.bytes().all(|c| c.is_ascii_digit())
+                                    || p.strip_prefix("0x")
+                                        .is_some_and(|x| x.bytes().all(|c| c.is_ascii_hexdigit())))
+                        })
+                }
+            }
+        }
+        use nlm_core::forward::ChannelKind;
+        match self {
+            Request::NasTest { url, .. } => local(host_of(url)),
+            Request::UpsTest { host, .. } => local(host),
+            // A prefix such as "127.0.0" (the scan adds .1–.254).
+            Request::UpsScan(prefix) => local(&format!("{}.1", prefix.trim().trim_end_matches('.'))),
+            Request::TestChannelDraft { channel, .. } => match &channel.kind {
+                ChannelKind::Email { host, .. } => local(host),
+                ChannelKind::Ntfy { server, .. } => local(host_of(server)),
+                ChannelKind::Webhook { url } => local(host_of(url)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     pub fn outbound_kind(&self) -> Option<&'static str> {
         Some(match self {
             Request::TestChannel(_) | Request::TestChannelDraft { .. } => "channel test",
@@ -231,6 +294,8 @@ impl Request {
                 | Request::UpsRun(_)
                 | Request::GrantUpsCommands { .. }
                 | Request::SetUpsPassword(_)
+                | Request::ResetUpsCalibration
+                | Request::ResetSnmpState
                 | Request::SetNasPassword(_)
                 | Request::SetNasUsername(_)
                 | Request::NasProbe
@@ -273,6 +338,7 @@ pub enum Response {
     Syslog(SyslogStatus),
     Snmp(SyslogStatus),
     Webhook(SyslogStatus),
+    Ntp(SyslogStatus),
     Forward(nlm_core::forward::ForwardStatus),
     Ups(Box<nlm_core::ups::UpsStatus>),
     Nas(Box<nlm_core::nas::NasStatus>),
@@ -335,10 +401,106 @@ pub enum Event {
     Syslog(SyslogStatus),
     Snmp(SyslogStatus),
     Webhook(SyslogStatus),
+    /// The time server's state or counters changed.
+    Ntp(SyslogStatus),
     /// Delivery counts changed.
     Forward(nlm_core::forward::ForwardStatus),
     /// UPS values, link or countdown changed.
     Ups(Box<nlm_core::ups::UpsStatus>),
     /// NAS status read.
     Nas(Box<nlm_core::nas::NasStatus>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Request;
+
+    /// Resets that change when the PC shuts down or reopen a replay window need an
+    /// administrator.
+    #[test]
+    fn resets_need_an_administrator() {
+        assert!(Request::ResetUpsCalibration.requires_admin());
+        assert!(Request::ResetSnmpState.requires_admin());
+        assert!(!Request::SnmpStatus.requires_admin());
+    }
+    use nlm_core::forward::{Channel, ChannelKind};
+
+    fn draft(kind: ChannelKind) -> Request {
+        Request::TestChannelDraft {
+            channel: Channel {
+                id: "t".into(),
+                name: "t".into(),
+                enabled: true,
+                kind,
+            },
+            secret: None,
+        }
+    }
+
+    /// The tests a non-administrator may start make the SYSTEM service connect somewhere;
+    /// they must not reach services on the PC itself (SSRF to loopback).
+    #[test]
+    fn outbound_requests_to_this_pc_are_recognised() {
+        let nas = |url: &str| Request::NasTest {
+            url: url.into(),
+            username: Some("u".into()),
+            password: Some("p".into()),
+            verify_tls: false,
+        };
+        let ups = |host: &str| Request::UpsTest {
+            host: host.into(),
+            port: 3493,
+            ups: "ups".into(),
+            username: String::new(),
+            password: Some("p".into()),
+        };
+        for local in [
+            nas("http://127.0.0.1:8080/"),
+            nas("https://LOCALHOST/"),
+            nas("http://[::1]:5000"),
+            nas("http://0.0.0.0"),
+            ups("127.0.0.2"),
+            ups("localhost"),
+            Request::UpsScan("127.0.0".into()),
+            // Short and numeric forms the Windows resolver turns into 127.0.0.1.
+            ups("127.1"),
+            ups("2130706433"),
+            ups("0x7f000001"),
+            ups("127.000.000.001"),
+            nas("http://0177.0.0.1/"),
+            Request::UpsScan("127.00.0".into()),
+            nas("http://[::ffff:127.0.0.1]/"),
+            draft(ChannelKind::Webhook {
+                url: "http://127.0.0.1:9000/x".into(),
+            }),
+            draft(ChannelKind::Ntfy {
+                server: "http://localhost:2586".into(),
+                topic: "t".into(),
+            }),
+            draft(ChannelKind::Email {
+                host: "127.0.0.1".into(),
+                port: 25,
+                security: Default::default(),
+                username: String::new(),
+                from: "a@b.c".into(),
+                to: vec!["a@b.c".into()],
+                verify_tls: true,
+            }),
+        ] {
+            assert!(local.targets_this_pc(), "{local:?}");
+        }
+        for remote in [
+            nas("http://192.168.137.92:8080/"),
+            ups("192.168.137.92"),
+            ups("nas.local"),
+            ups("1e100.net"),
+            Request::UpsScan("192.168.137".into()),
+            draft(ChannelKind::Webhook {
+                url: "https://example.com/hook".into(),
+            }),
+            Request::NasStatus,
+        ] {
+            assert!(!remote.targets_this_pc(), "{remote:?}");
+        }
+    }
 }

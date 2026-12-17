@@ -12,9 +12,10 @@ use crate::network::{Field as NetField, NetHit, NetworkPage};
 use crate::overview::{OverField, OverHit, OverviewPage};
 use crate::receivers::{Area, RField, RHit, ReceiversPage, Stored};
 use crate::settings_home::{HomeField, HomeHit, SetSub, SettingsHome};
+use crate::settings_search::{self as find, FindReply, Finder};
 use crate::text::{tr, Lang};
 use crate::ups::{UpsField, UpsHit, UpsPage};
-use nlm_fluent::anim::Tween;
+use nlm_fluent::anim::{EaseInOut, TimedSpring};
 use nlm_fluent::frame::{Align, Font, Frame, Measure};
 use nlm_fluent::metrics::{self as m, scale};
 use nlm_fluent::textinput::{Key, KeyReply};
@@ -362,10 +363,69 @@ enum Hit {
     Guard(FHit<GuardHit, GField>),
     UpsSet(FHit<UpsHit, UpsField>),
     Recv(FHit<RHit, RField>),
-    /// The back button next to a settings area's title.
-    Back,
-    /// The "設定" in the title of a settings area.
-    Crumb,
+    /// An upper level of the breadcrumb trail (doc §7.4), counted from the left.
+    Crumb(u8),
+    /// "Find a setting": the title-bar box, a result row, the rest of the results panel.
+    Find,
+    FindRow(u8),
+    FindPanel,
+}
+
+/// Page switch length and rise, in design pixels (Tor ui-design §5.2).
+const PAGE_IN_MS: u64 = 220;
+const PAGE_RISE: i32 = 20;
+/// A dialog's fade-in and rise (Tor ui-design §6.8).
+const DIALOG_FADE_MS: u64 = 160;
+const DIALOG_RISE: i32 = 18;
+
+/// A settings sub-page slide in progress (Tor ui-design §5.2): the page we left stays drawn
+/// while the new one travels; `dir` is +1 going into an area (new from the right), -1 back.
+struct SubSlide {
+    from: SetSub,
+    dir: i32,
+    /// 0 → 1 on a critically damped spring.
+    spring: TimedSpring,
+}
+
+/// The opening animation of a dialog: starts each time one appears (closed → open).
+struct DialogAnim {
+    open: bool,
+    fade: EaseInOut,
+    /// 0 → 1; the box is `(1 - value)` of [`DIALOG_RISE`] below its place.
+    rise: TimedSpring,
+}
+
+impl DialogAnim {
+    fn new() -> Self {
+        Self {
+            open: false,
+            fade: EaseInOut::settled(),
+            rise: TimedSpring::critical(1.0),
+        }
+    }
+
+    /// Tells whether a dialog is showing in this frame; a new one restarts the animation.
+    fn update(&mut self, open: bool, now: Instant) {
+        if open && !self.open {
+            self.fade = EaseInOut::start(now, DIALOG_FADE_MS);
+            self.rise = TimedSpring::critical(0.0);
+            self.rise.set_target(1.0, now);
+        }
+        self.open = open;
+    }
+
+    fn opacity(&self, now: Instant) -> f32 {
+        self.fade.value(now)
+    }
+
+    /// How far below its place the box is, 0..=1 of the full rise.
+    fn offset(&self, now: Instant) -> f32 {
+        (1.0 - self.rise.value(now)).max(0.0)
+    }
+
+    fn animating(&self, now: Instant) -> bool {
+        self.open && (!self.fade.done(now) || self.rise.animating(now))
+    }
 }
 
 pub struct ControlCenter {
@@ -373,8 +433,10 @@ pub struct ControlCenter {
     rail: NavRail,
     hover: Option<Hit>,
     pressed: Option<Hit>,
-    /// Page switch slide-in (doc §11: 200 ms, from 14 px below).
-    page_in: Tween,
+    /// Page switch: fade in and rise from 20 px below over 220 ms (Tor ui-design §5.2).
+    page_in: EaseInOut,
+    dialog: DialogAnim,
+    slide: Option<SubSlide>,
     service: ServiceView,
     inbox: InboxPage,
     recv: ReceiversPage,
@@ -393,6 +455,39 @@ pub struct ControlCenter {
     /// Where in-page links came from (page, settings area, scroll), newest last: the back
     /// arrow returns there ("previous page", not "one level up"). Cleared by the rail.
     history: Vec<(usize, SetSub, i32)>,
+    /// "Find a setting" in the title bar of the Settings page.
+    find: Finder,
+}
+
+/// The form page that shows a settings area.
+fn fp_of(sub: SetSub) -> Fp {
+    match sub {
+        SetSub::Home => Fp::Home,
+        SetSub::Nas => Fp::NasSet,
+        SetSub::Guard => Fp::Guard,
+        SetSub::Ups => Fp::UpsSet,
+        SetSub::Senders
+        | SetSub::Smtp
+        | SetSub::Syslog
+        | SetSub::Snmp
+        | SetSub::Webhook
+        | SetSub::Ntp
+        | SetSub::Retention => Fp::Recv,
+    }
+}
+
+/// The part of the receivers page that shows a settings area, if it is one.
+fn area_of(sub: SetSub) -> Option<Area> {
+    Some(match sub {
+        SetSub::Senders => Area::Senders,
+        SetSub::Smtp => Area::Smtp,
+        SetSub::Syslog => Area::Syslog,
+        SetSub::Snmp => Area::Snmp,
+        SetSub::Webhook => Area::Webhook,
+        SetSub::Ntp => Area::Ntp,
+        SetSub::Retention => Area::Retention,
+        SetSub::Home | SetSub::Nas | SetSub::Ups | SetSub::Guard => return None,
+    })
 }
 
 impl ControlCenter {
@@ -410,7 +505,9 @@ impl ControlCenter {
             rail: NavRail::new(items),
             hover: None,
             pressed: None,
-            page_in: Tween::settled(1.0),
+            page_in: EaseInOut::settled(),
+            dialog: DialogAnim::new(),
+            slide: None,
             service: ServiceView::default(),
             inbox: InboxPage::new(lang, utc_offset),
             recv: ReceiversPage::new(lang),
@@ -442,6 +539,7 @@ impl ControlCenter {
             ups_set: UpsPage::settings(lang),
             set_sub: SetSub::Home,
             history: Vec::new(),
+            find: Finder::default(),
         }
         .with_service(service)
     }
@@ -481,6 +579,7 @@ impl ControlCenter {
                 Area::Smtp => SetSub::Smtp,
                 Area::Syslog => SetSub::Syslog,
                 Area::Snmp => SetSub::Snmp,
+                Area::Ntp => SetSub::Ntp,
                 _ => SetSub::Webhook,
             };
             m.insert(sub, st);
@@ -549,13 +648,18 @@ impl ControlCenter {
                 self.ups_set.apply(ev.clone());
                 self.ups.apply(ev);
             }
+            UiEvent::UpsCalibrationReset(_) => self.ups_set.apply(ev),
             UiEvent::Guard(_) => self.guard.apply(ev),
             UiEvent::Nas(_) | UiEvent::NasStatus(_) | UiEvent::NasTested(_) => {
                 self.nas_set.apply(ev.clone());
                 self.nas.apply(ev);
             }
             UiEvent::Updates(_) | UiEvent::UpdateChecked(_) | UiEvent::UpdateInstalled(_) => self.about.apply(ev),
-            UiEvent::SmtpStatus(_) | UiEvent::SyslogStatus(_) | UiEvent::SnmpStatus(_) | UiEvent::WebhookStatus(_) => {
+            UiEvent::SmtpStatus(_)
+            | UiEvent::SyslogStatus(_)
+            | UiEvent::SnmpStatus(_)
+            | UiEvent::WebhookStatus(_)
+            | UiEvent::NtpStatus(_) => {
                 self.fwd.apply(ev.clone());
                 self.recv.apply(ev);
             }
@@ -614,69 +718,104 @@ impl ControlCenter {
             Page::About => Some(Fp::About),
             Page::Overview => Some(Fp::Over),
             Page::Network => Some(Fp::Net),
-            Page::Settings => match self.set_sub {
-                SetSub::Home => Some(Fp::Home),
-                SetSub::Nas => Some(Fp::NasSet),
-                SetSub::Guard => Some(Fp::Guard),
-                SetSub::Ups => Some(Fp::UpsSet),
-                SetSub::Senders
-                | SetSub::Smtp
-                | SetSub::Syslog
-                | SetSub::Snmp
-                | SetSub::Webhook
-                | SetSub::Retention => Some(Fp::Recv),
-            },
+            Page::Settings => Some(fp_of(self.set_sub)),
             _ => None,
         }
-    }
-
-    /// The back button left of a settings area's title.
-    /// The "設定" of the "設定 › area" title: clicking it goes back like the arrow.
-    fn crumb_rect(&self, panel: Rect, dpi: u32) -> Option<Rect> {
-        if !self.in_settings_area() {
-            return None;
-        }
-        self.back_rect(panel, dpi).map(|b| {
-            let hw = (self.page().label(self.lang).chars().count() as i32) * scale(26, dpi);
-            Rect::new(b.right() + scale(4, dpi), b.y, hw + scale(8, dpi), b.h)
-        })
     }
 
     fn in_settings_area(&self) -> bool {
         self.page() == Page::Settings && self.set_sub != SetSub::Home
     }
 
-    /// Shown in a settings area, and on any page reached through an in-page link.
-    fn back_rect(&self, panel: Rect, dpi: u32) -> Option<Rect> {
-        (self.in_settings_area() || !self.history.is_empty()).then(|| {
-            Rect::new(
-                panel.x + scale(m::CONTENT_LEFT_PAD, dpi) - scale(6, dpi),
-                scale(m::PAGE_TITLE_Y, dpi) - scale(4, dpi),
-                scale(36, dpi),
-                scale(32, dpi),
-            )
-        })
+    /// The title as a breadcrumb trail (doc §7.4): (rect, text, clickable). At most three
+    /// levels; one level is a plain page title. A settings area starts with "設定"; a page
+    /// reached through a link starts with the page it came from.
+    fn crumbs(&self, panel: Rect, dpi: u32, ms: &dyn Measure) -> Vec<(Rect, String, bool)> {
+        let l = self.lang;
+        let came_from = self.history.last().map(|&(i, sub, _)| {
+            if PAGES[i] == Page::Settings && sub != SetSub::Home {
+                (sub.title(l).to_string(), Some(sub))
+            } else {
+                (PAGES[i].label(l).to_string(), None)
+            }
+        });
+        let mut names: Vec<String> = Vec::new();
+        if self.in_settings_area() {
+            names.push(self.page().label(l).into());
+            // The area it was linked from, unless that is the page itself or the top.
+            if let Some((t, Some(sub))) = &came_from {
+                if *sub != self.set_sub && self.history.last().is_some_and(|h| PAGES[h.0] == Page::Settings) {
+                    names.push(t.clone());
+                }
+            }
+            names.push(self.set_sub.title(l).into());
+        } else {
+            if let Some((t, _)) = came_from {
+                names.push(t);
+            }
+            names.push(self.page().label(l).into());
+        }
+        let y = scale(m::PAGE_TITLE_Y, dpi) - scale(6, dpi);
+        let h = scale(36, dpi);
+        let sep = ms.text_width("›", Font::Hero) + 2 * scale(6, dpi);
+        let mut x = panel.x + scale(m::CONTENT_LEFT_PAD, dpi);
+        let last = names.len() - 1;
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let w = ms.text_width(&t, Font::Hero) + scale(4, dpi);
+                let r = Rect::new(x, y, w, h);
+                x += w + sep;
+                (r, t, i < last)
+            })
+            .collect()
+    }
+
+    /// An upper level of the trail was clicked: the first one of a settings area goes to
+    /// the top of Settings and forgets the trail; any other goes back one step.
+    fn crumb(&mut self, i: u8, now: Instant) {
+        if i == 0 && self.in_settings_area() {
+            self.history.clear();
+            self.open_settings(SetSub::Home, now);
+        } else {
+            self.back(now);
+        }
     }
 
     /// Opens an area of the Settings page.
     fn open_settings(&mut self, sub: SetSub, now: Instant) {
+        // Between the top level and an area the content slides (Tor ui-design §5.2); from
+        // another rail page (its fade-in still running) or between areas it only fades.
+        let from = self.set_sub;
+        let slides = self.page() == Page::Settings
+            && self.page_in.done(now)
+            && from != sub
+            && (from == SetSub::Home || sub == SetSub::Home);
+        if slides {
+            let mut spring = TimedSpring::critical(0.0);
+            spring.set_target(1.0, now);
+            let dir = if sub == SetSub::Home { -1 } else { 1 };
+            self.slide = Some(SubSlide { from, dir, spring });
+        } else {
+            self.slide = None;
+            self.page_in = EaseInOut::start(now, PAGE_IN_MS);
+        }
         self.set_sub = sub;
-        self.page_in = Tween::start(0.0, 1.0, 200, now);
         self.recv.page_blur();
         self.nas_set.page_blur();
         self.guard.page_blur();
         self.ups_set.page_blur();
         match sub {
             SetSub::Home => {}
-            SetSub::Senders | SetSub::Smtp | SetSub::Syslog | SetSub::Snmp | SetSub::Webhook | SetSub::Retention => {
-                self.recv.area = match sub {
-                    SetSub::Senders => Area::Senders,
-                    SetSub::Smtp => Area::Smtp,
-                    SetSub::Syslog => Area::Syslog,
-                    SetSub::Snmp => Area::Snmp,
-                    SetSub::Webhook => Area::Webhook,
-                    _ => Area::Retention,
-                };
+            SetSub::Senders
+            | SetSub::Smtp
+            | SetSub::Syslog
+            | SetSub::Snmp
+            | SetSub::Webhook
+            | SetSub::Ntp
+            | SetSub::Retention => {
+                self.recv.area = area_of(sub).unwrap_or(Area::Retention);
                 self.recv.form_mut().scroll = 0;
                 self.recv.load();
             }
@@ -697,11 +836,30 @@ impl ControlCenter {
     pub fn animating(&self, now: Instant) -> bool {
         let glide = self
             .fp()
-            .is_some_and(|fp| on_fp_ref!(self, fp, p, _w, _u, p.form().gliding));
-        self.rail.animating(now) || !self.page_in.done(now) || self.inbox.animating(now) || glide
+            .is_some_and(|fp| on_fp_ref!(self, fp, p, _w, _u, p.form().animating(now)));
+        self.rail.animating(now)
+            || !self.page_in.done(now)
+            || self.dialog.animating(now)
+            || self.slide.as_ref().is_some_and(|s| s.spring.animating(now))
+            || self.inbox.animating(now)
+            || self.fwd.animating(now)
+            || self.find.animating(now)
+            || glide
     }
 
     fn hit(&self, x: i32, y: i32, cx: &Cx) -> Option<Hit> {
+        // "Find a setting": the box and the results panel hanging over the page.
+        if self.page() == Page::Settings {
+            if self.find.field.is_some_and(|r| r.contains(x, y)) {
+                return Some(Hit::Find);
+            }
+            if self.find.panel_rect(cx.dpi).is_some_and(|p| p.contains(x, y)) {
+                return Some(match self.find.row_at(x, y, cx.dpi) {
+                    Some(i) => Hit::FindRow(i as u8),
+                    None => Hit::FindPanel,
+                });
+            }
+        }
         // While a dialog is open the rail (dimmed) takes no clicks.
         let panel = self.panel(cx.w, cx.h, cx.dpi, cx.now);
         if !panel.contains(x, y) && self.modal_open(panel, cx.dpi, cx.measure) {
@@ -716,11 +874,10 @@ impl ControlCenter {
         }
         {
             let panel = self.panel(cx.w, cx.h, cx.dpi, cx.now);
-            if self.back_rect(panel, cx.dpi).is_some_and(|r| r.contains(x, y)) {
-                return Some(Hit::Back);
-            }
-            if self.crumb_rect(panel, cx.dpi).is_some_and(|r| r.contains(x, y)) {
-                return Some(Hit::Crumb);
+            for (i, (r, _, up)) in self.crumbs(panel, cx.dpi, cx.measure).into_iter().enumerate() {
+                if up && r.contains(x, y) {
+                    return Some(Hit::Crumb(i as u8));
+                }
             }
         }
         if self.page() == Page::Forward {
@@ -768,6 +925,10 @@ impl ControlCenter {
             let panel = self.panel(cx.w, cx.h, cx.dpi, cx.now);
             return self.fwd.drag(f, x, panel, cx.dpi, cx.measure);
         }
+        if let (Some(Hit::Find), Some(r)) = (self.pressed, self.find.field) {
+            self.find.input.click(x, r, true, cx.dpi, cx.measure);
+            return true;
+        }
         if let Some(Hit::Inbox(InboxHit::Scrollbar | InboxHit::Search)) = self.pressed {
             let panel = self.panel(cx.w, cx.h, cx.dpi, cx.now);
             return self.inbox.drag(x, y, panel, cx.dpi, cx.measure);
@@ -783,6 +944,10 @@ impl ControlCenter {
             None => false,
         };
         let h = self.hit(x, y, cx);
+        // The pointer selects the result under it.
+        if let Some(Hit::FindRow(i)) = h {
+            self.find.sel = i as usize;
+        }
         (std::mem::replace(&mut self.hover, h) != h) || menu || pointer
     }
 
@@ -803,7 +968,20 @@ impl ControlCenter {
             return true;
         }
         self.pressed = self.hit(x, y, cx);
-        let mut dirty = self.pressed.is_some();
+        match self.pressed {
+            Some(Hit::Find) => {
+                self.find.focus = true;
+                if let Some(r) = self.find.field {
+                    self.find.input.click(x, r, cx.shift, cx.dpi, cx.measure);
+                }
+                self.find.sync(cx.now);
+                return true;
+            }
+            // A result acts on release.
+            Some(Hit::FindRow(_) | Hit::FindPanel) => return true,
+            _ => {}
+        }
+        let mut dirty = self.pressed.is_some() | self.find.blur();
         if self.page() == Page::Notifications {
             let panel = self.panel(cx.w, cx.h, cx.dpi, cx.now);
             let ih = match self.pressed {
@@ -841,7 +1019,32 @@ impl ControlCenter {
         dirty
     }
 
-    pub fn key(&mut self, k: &Key, _cx: &Cx) -> KeyReply {
+    pub fn key(&mut self, k: &Key, cx: &Cx) -> KeyReply {
+        if self.page() == Page::Settings && self.find.focus {
+            let reply = self.find.key(k, cx.now);
+            // The index is built for the first query (and again after it was cleared).
+            if self.find.index.is_none() && !self.find.query().trim().is_empty() {
+                self.find.index = Some(self.find_index(cx.dpi, cx.measure));
+            }
+            let repaint = KeyReply {
+                repaint: true,
+                clipboard: None,
+            };
+            match reply {
+                FindReply::Ignored => {}
+                FindReply::Repaint | FindReply::Changed => return repaint,
+                FindReply::Clipboard(t) => {
+                    return KeyReply {
+                        repaint: true,
+                        clipboard: Some(t),
+                    }
+                }
+                FindReply::Open(e) => {
+                    self.open_found(&e, cx);
+                    return repaint;
+                }
+            }
+        }
         match self.page() {
             Page::Notifications => self.inbox.key(k),
             Page::Forward => self.fwd.key(k),
@@ -863,7 +1066,7 @@ impl ControlCenter {
             | self.guard.page_blur()
             | self.ups_set.page_blur()
             | self.over.page_blur();
-        let c = self.inbox.blur() | self.inbox.close_menu();
+        let c = self.inbox.blur() | self.inbox.close_menu() | self.find.blur();
         self.inbox.release();
         a || b || c
     }
@@ -881,6 +1084,7 @@ impl ControlCenter {
                 | Some(Hit::Guard(FHit::Input(_)))
                 | Some(Hit::UpsSet(FHit::Input(_)))
                 | Some(Hit::Inbox(InboxHit::Search))
+                | Some(Hit::Find)
         )
     }
 
@@ -958,11 +1162,13 @@ impl ControlCenter {
                         self.open_settings(sub, cx.now);
                     }
                 }
-                Hit::Back => self.back(cx.now),
-                Hit::Crumb => {
-                    self.history.clear();
-                    self.open_settings(SetSub::Home, cx.now);
+                Hit::Crumb(i) => self.crumb(i, cx.now),
+                Hit::FindRow(i) => {
+                    if let Some(e) = self.find.hits().get(i as usize).map(|e| (*e).clone()) {
+                        self.open_found(&e, cx);
+                    }
                 }
+                Hit::Find | Hit::FindPanel => {}
                 Hit::Over(h) => {
                     self.over.page_up(h);
                     if let Some(p) = self.over.goto.take() {
@@ -1045,7 +1251,9 @@ impl ControlCenter {
         if i == self.rail.selected {
             return;
         }
+        self.slide = None;
         self.inbox.close_menu();
+        self.find.blur();
         self.net.page_blur();
         self.recv.page_blur();
         self.fwd.blur();
@@ -1054,7 +1262,7 @@ impl ControlCenter {
         self.about.page_blur();
         self.over.page_blur();
         self.rail.select(i, now);
-        self.page_in = Tween::start(0.0, 1.0, 200, now);
+        self.page_in = EaseInOut::start(now, PAGE_IN_MS);
         match PAGES[i] {
             Page::Notifications => self.inbox.commands.push(UiCommand::Load(self.inbox.query())),
             Page::Settings => self.open_settings(SetSub::Home, now),
@@ -1107,6 +1315,8 @@ impl ControlCenter {
     pub fn hand_cursor(&self) -> bool {
         matches!(self.hover, Some(h) if h != Hit::Inbox(InboxHit::List)
             && h != Hit::Inbox(InboxHit::Search)
+            && h != Hit::Find
+            && h != Hit::FindPanel
             && h != Hit::Net(FHit::Area)
             && h != Hit::Fwd(FwdHit::Area)
             && !matches!(h, Hit::Ups(FHit::Area | FHit::Input(_)) | Hit::Nas(FHit::Area | FHit::Input(_)) | Hit::About(FHit::Area | FHit::Input(_)) | Hit::Over(FHit::Area | FHit::Input(_)))
@@ -1139,19 +1349,174 @@ impl ControlCenter {
             Some(Hit::Rail(r)) => Some(r),
             _ => None,
         };
+        self.rail.set_hover(rail_hover.or(rail_pressed), now);
         self.rail.paint(&mut f, t, dpi, now, rail_hover, rail_pressed);
         // A dialog dims the whole window: the page does its part, this the rail and the
         // title bar (above y = 0 once the host moves the frame under its title).
-        if self.modal_open(panel, dpi, cx.measure) {
-            let a = nlm_fluent::widgets::scrim_alpha(t);
+        let modal = self.modal_open(panel, dpi, cx.measure);
+        self.dialog.update(modal, now);
+        let dialog_fade = self.dialog.opacity(now);
+        if modal {
+            let a = nlm_fluent::widgets::scrim_alpha(t) * dialog_fade;
             let up = scale(80, dpi);
             f.rect(Rect::new(0, -up, panel.x, cx.h + up), 0x000000, a);
             f.rect(Rect::new(panel.x, -up, panel.w, up), 0x000000, a);
         }
 
-        // Page content, sliding in after a page switch.
-        let slide = ((1.0 - self.page_in.value(now)) * scale(14, dpi) as f32).round() as i32;
+        // Page content: fades in and rises after a page switch (Tor ui-design §5.2).
+        let appear = self.page_in.value(now);
+        let slide = ((1.0 - appear) * scale(PAGE_RISE, dpi) as f32).round() as i32;
         f.clip(Some(panel.inflate(-1)));
+        if self.slide.as_ref().is_some_and(|sl| !sl.spring.animating(now)) {
+            self.slide = None;
+        }
+        let mut page = self.paint_content(cx, panel, t, dialog_fade);
+        if let Some(sl) = self.slide.as_ref().map(|sl| (sl.from, sl.dir, sl.spring.value(now))) {
+            // Both pages travel by page width + 40 px: the new one from the side we go to,
+            // the one we left (drawn as it was) off to the other (Tor ui-design §5.2).
+            let (from, dir, p) = sl;
+            let dist = (panel.w + scale(40, dpi)) as f32;
+            let now_sub = self.set_sub;
+            self.set_sub = from;
+            let mut old = self.paint_content(cx, panel, t, dialog_fade);
+            self.set_sub = now_sub;
+            old.translate((-(dir as f32) * p * dist).round() as i32, 0);
+            page.translate(((dir as f32) * (1.0 - p) * dist).round() as i32, 0);
+            let clip = panel.inflate(-1);
+            let mut both = Frame::default();
+            both.append_clipped(old, clip);
+            both.append_clipped(page, clip);
+            page = both;
+        }
+        // The breadcrumb does not slide; it fades and rises with a rail page switch.
+        let mut crumbs = Frame::default();
+        self.paint_crumbs(&mut crumbs, panel, cx.dpi, t, cx.measure);
+        page.append(crumbs);
+        page.fade(appear);
+        page.translate(0, slide);
+        f.append(page);
+        f.clip(None);
+        // The page's search box, in the title bar (Tor ui-design §7.1).
+        let search = self.title_search(cx);
+        self.inbox.title_search = search.filter(|_| self.page() == Page::Notifications);
+        self.find.field = search.filter(|_| self.page() == Page::Settings);
+        self.find.dpi = dpi;
+        if self.page() == Page::Notifications {
+            let hover = match self.hover {
+                Some(Hit::Inbox(i)) => Some(i),
+                _ => None,
+            };
+            self.inbox.paint_title_search(&mut f, dpi, t, cx.measure, hover);
+        }
+        if self.find.field.is_some() {
+            let hovered = self.hover == Some(Hit::Find);
+            self.find.paint(&mut f, self.lang, hovered, t, dpi, cx.measure, now);
+        }
+        f
+    }
+
+    /// The labels of every settings page for "find a setting": each page laid out once,
+    /// off-screen, at a fixed width with the data it has now.
+    fn find_index(&mut self, dpi: u32, ms: &dyn Measure) -> Vec<find::Entry> {
+        let panel = Rect::new(0, 0, scale(945, dpi), scale(700, dpi));
+        let area = self.recv.area;
+        let pages = SetSub::ALL
+            .into_iter()
+            .map(|sub| {
+                let labels = self.page_labels(sub, panel, dpi, ms);
+                (sub, labels.into_iter().map(|(t, _)| t).collect())
+            })
+            .collect();
+        self.recv.area = area;
+        find::assemble(self.lang, pages)
+    }
+
+    /// The labels a settings area draws at `panel` (content coordinates). Switches the
+    /// receivers page to that area.
+    fn page_labels(&mut self, sub: SetSub, panel: Rect, dpi: u32, ms: &dyn Measure) -> Vec<(String, Rect)> {
+        if let Some(a) = area_of(sub) {
+            self.recv.area = a;
+        }
+        // The protection page shows nothing but "loading" before its data comes: its rows are
+        // the same for any data, so the defaults stand in.
+        let stand_in = sub == SetSub::Guard && self.guard.data.is_none();
+        if stand_in {
+            self.guard.data = Some(Default::default());
+        }
+        let fp = fp_of(sub);
+        let labels = crate::form::record_labels(|| {
+            on_fp_ref!(self, fp, p, _w, _u, {
+                let _ = p.build(panel, dpi, ms);
+            })
+        })
+        .1;
+        if stand_in {
+            self.guard.data = None;
+        }
+        labels
+    }
+
+    /// Opens a result of "find a setting": its area, the query cleared, the setting scrolled
+    /// to the middle of the view and highlighted (Tor ui-design §5.2).
+    fn open_found(&mut self, e: &find::Entry, cx: &Cx) {
+        self.find.clear();
+        self.find.blur();
+        if self.set_sub != e.sub {
+            self.history.clear();
+            self.open_settings(e.sub, cx.now);
+        }
+        let (panel, dpi, ms) = (self.panel(cx.w, cx.h, cx.dpi, cx.now), cx.dpi, cx.measure);
+        let target = self
+            .page_labels(e.sub, panel, dpi, ms)
+            .into_iter()
+            .find(|(t, _)| t.trim() == e.label)
+            .map(|(_, r)| r);
+        let fp = fp_of(e.sub);
+        let now = cx.now;
+        on_fp!(self, fp, p, _w, _u, {
+            let (_, height) = p.build(panel, dpi, ms);
+            let form = p.form_mut();
+            match target {
+                Some(r) => {
+                    let vp = crate::form::viewport(panel, dpi);
+                    form.scroll = r.y + r.h / 2 - (vp.y + vp.h / 2);
+                    form.clamp_scroll(panel, dpi, height);
+                    form.highlight = Some((r, now));
+                }
+                None => form.scroll = 0,
+            }
+        });
+    }
+
+    /// Where the current page's title-bar search box goes (above y = 0), if it has one and
+    /// there is room: only the notification center searches.
+    fn title_search(&self, cx: &Cx) -> Option<Rect> {
+        if !matches!(self.page(), Page::Notifications | Page::Settings) {
+            return None;
+        }
+        let dpi = cx.dpi;
+        let title_end = scale(m::TITLE_X, dpi) + cx.measure.text_width(&self.title(), Font::WindowTitle);
+        let r = m::title_search_rect(cx.w, title_end, dpi)?;
+        Some(Rect::new(r.x, r.y - scale(m::TITLEBAR_H, dpi), r.w, r.h))
+    }
+
+    /// A title-bar control under (x, y) (y < 0): the search box, and on Settings the results
+    /// panel hanging below it.
+    pub fn titlebar_client(&self, x: i32, y: i32) -> bool {
+        match self.page() {
+            Page::Notifications => self.inbox.title_search.is_some_and(|r| r.contains(x, y)),
+            Page::Settings => {
+                self.find.field.is_some_and(|r| r.contains(x, y))
+                    || self.find.panel_rect(self.find.dpi).is_some_and(|r| r.contains(x, y))
+            }
+            _ => false,
+        }
+    }
+
+    /// The page's content (title, cards, dialog layer) as a frame, for the current page and
+    /// settings area.
+    fn paint_content(&mut self, cx: &Cx, panel: Rect, t: &Theme, dialog_fade: f32) -> Frame {
+        let (dpi, now) = (cx.dpi, cx.now);
         let mut page = Frame::default();
         self.paint_page(&mut page, panel, dpi, t);
         if self.page() == Page::Notifications {
@@ -1183,10 +1548,38 @@ impl ControlCenter {
                 p.page_paint(&mut page, panel, dpi, t, ms, un(hover), un(pressed))
             );
         }
-        page.translate(0, slide);
-        f.append(page);
-        f.clip(None);
-        f
+        // A dialog (scrim and box) fades in and the box rises (Tor ui-design §6.8).
+        if let Some((mut scrim, mut body)) = page.take_overlay() {
+            let rise = (self.dialog.offset(now) * scale(DIALOG_RISE, dpi) as f32).round() as i32;
+            scrim.fade(dialog_fade);
+            body.fade(dialog_fade);
+            body.translate(0, rise);
+            page.append(scrim);
+            page.append(body);
+        }
+        page
+    }
+
+    /// The title as a breadcrumb trail (doc §7.4): upper names secondary and clickable,
+    /// "›" between, the current page in the primary colour. Drawn apart from the content:
+    /// it stays in place while a settings sub-page slides.
+    fn paint_crumbs(&self, f: &mut Frame, panel: Rect, dpi: u32, t: &Theme, ms: &dyn Measure) {
+        let crumbs = self.crumbs(panel, dpi, ms);
+        for (i, (r, text, up)) in crumbs.iter().enumerate() {
+            let hot = *up && self.hover == Some(Hit::Crumb(i as u8));
+            let color = if !*up || hot { t.text_primary } else { t.text_secondary };
+            let w = if *up { r.w } else { (panel.right() - r.x).max(r.w) };
+            f.text(Rect::new(r.x, r.y, w, r.h), text, Font::Hero, color, Align::Left);
+            if *up {
+                f.text(
+                    Rect::new(r.right() + scale(6, dpi), r.y, scale(24, dpi), r.h),
+                    "›",
+                    Font::Hero,
+                    t.text_secondary,
+                    Align::Left,
+                );
+            }
+        }
     }
 
     fn paint_page(&self, f: &mut Frame, panel: Rect, dpi: u32, t: &Theme) {
@@ -1194,64 +1587,6 @@ impl ControlCenter {
         let x = panel.x + scale(m::CONTENT_LEFT_PAD, dpi);
         let cw = (panel.right() - x - scale(m::CONTENT_LEFT_PAD, dpi)).max(scale(200, dpi));
         let page = self.page();
-        match self.back_rect(panel, dpi) {
-            // A settings area: back button, then "設定 › area".
-            Some(b) => {
-                if self.hover == Some(Hit::Back) {
-                    f.round_rect(b, scale(6, dpi) as f32, t.btn_hover_bg, 1.0, None);
-                }
-                f.glyph(b, '\u{E72B}', 12, t.text_primary);
-                let tx = b.right() + scale(8, dpi);
-                if !self.in_settings_area() {
-                    // A page reached through a link: the arrow, then its plain title.
-                    f.text(
-                        Rect::new(tx, scale(m::PAGE_TITLE_Y, dpi) - scale(6, dpi), cw, scale(36, dpi)),
-                        page.label(l),
-                        Font::Hero,
-                        t.text_primary,
-                        Align::Left,
-                    );
-                } else {
-                    let home = page.label(l);
-                    let hw = (home.chars().count() as i32) * scale(26, dpi);
-                    if let Some(c) = self.crumb_rect(panel, dpi) {
-                        let a = match (self.hover == Some(Hit::Crumb), self.pressed == Some(Hit::Crumb)) {
-                            (_, true) => 0.45,
-                            (true, _) => 1.0,
-                            _ => 0.0,
-                        };
-                        if a > 0.0 {
-                            f.round_rect(c, scale(6, dpi) as f32, t.btn_hover_bg, a, None);
-                        }
-                    }
-                    f.text(
-                        Rect::new(tx, scale(m::PAGE_TITLE_Y, dpi) - scale(6, dpi), hw, scale(36, dpi)),
-                        home,
-                        Font::Hero,
-                        if self.hover == Some(Hit::Crumb) {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        },
-                        Align::Left,
-                    );
-                    f.text(
-                        Rect::new(tx + hw, scale(m::PAGE_TITLE_Y, dpi) - scale(6, dpi), cw, scale(36, dpi)),
-                        format!("›  {}", self.set_sub.title(l)),
-                        Font::Hero,
-                        t.text_primary,
-                        Align::Left,
-                    );
-                }
-            }
-            None => f.text(
-                Rect::new(x, scale(m::PAGE_TITLE_Y, dpi) - scale(6, dpi), cw, scale(36, dpi)),
-                page.label(l),
-                Font::Hero,
-                t.text_primary,
-                Align::Left,
-            ),
-        }
         let y = scale(m::FIRST_CARD_Y, dpi);
         let pad = scale(m::CARD_PAD, dpi);
         let line = scale(22, dpi);
@@ -1304,6 +1639,305 @@ mod tests {
             .collect()
     }
 
+    fn cx_at<'a>(m: &'a ApproxMeasure, now: Instant) -> Cx<'a> {
+        Cx {
+            shift: false,
+            w: 1140,
+            h: 860,
+            dpi: 96,
+            measure: m,
+            now,
+        }
+    }
+
+    /// The title text of a paint: (y, opacity).
+    fn title_op(f: &Frame) -> (i32, f32) {
+        f.ops
+            .iter()
+            .find_map(|o| match o {
+                Op::Text(t) if t.font == Font::Hero => Some((t.rect.y, t.alpha)),
+                _ => None,
+            })
+            .expect("a page title")
+    }
+
+    /// Tor ui-design §5.2: a page switch fades the new page in while it rises 20 px, over
+    /// 220 ms with ease-in-out.
+    #[test]
+    fn page_switch_fades_in_and_rises_20px() {
+        let t0 = Instant::now();
+        let m = ApproxMeasure { dpi: 96 };
+        let theme = Theme::new(true, Accent::default());
+        let mut cc = ControlCenter::new(Lang::Zh, ServiceView::default(), 0);
+        cc.go(1, t0);
+        let rest = title_op(&cc.paint(&cx_at(&m, t0 + Duration::from_millis(400)), &theme, false));
+        assert_eq!(rest.1, 1.0);
+        let start = title_op(&cc.paint(&cx_at(&m, t0), &theme, false));
+        assert_eq!(start.0 - rest.0, 20, "starts 20 px below");
+        assert_eq!(start.1, 0.0);
+        assert!(cc.animating(t0 + Duration::from_millis(100)));
+        let mid = title_op(&cc.paint(&cx_at(&m, t0 + Duration::from_millis(110)), &theme, false));
+        assert_eq!(mid.0 - rest.0, 10, "half way at half the time");
+        assert!((mid.1 - 0.5).abs() < 0.01, "{}", mid.1);
+        assert!(cc.page_in.done(t0 + Duration::from_millis(230)));
+        assert!(!cc.animating(t0 + Duration::from_millis(1000)));
+    }
+
+    /// Tor ui-design §6.7, §7.1: the notification center's search box sits in the title bar
+    /// (above y = 0), centred on the whole window; it takes the pointer there while the rest
+    /// of the title bar stays a caption. Other pages show no search box.
+    #[test]
+    fn search_box_lives_in_the_title_bar() {
+        let t0 = Instant::now();
+        let m = ApproxMeasure { dpi: 96 };
+        let theme = Theme::new(true, Accent::default());
+        let mut cc = ControlCenter::new(Lang::Zh, ServiceView::default(), 0);
+        cc.go(1, t0);
+        let later = t0 + Duration::from_millis(500);
+        let cx = cx_at(&m, later);
+        let f = cc.paint(&cx, &theme, false);
+        let r = cc.inbox.title_search.expect("a title-bar search box");
+        assert!(r.bottom() <= 0, "above the content: {r:?}");
+        assert!((r.x + r.w / 2 - 1140 / 2).abs() <= 1, "centred: {r:?}");
+        assert_eq!(r.h, 26);
+        let ph = f.ops.iter().find_map(|o| match o {
+            Op::Text(t) if t.text == "搜尋通知" => Some(t.rect),
+            _ => None,
+        });
+        assert!(ph.is_some_and(|p| p.y < 0), "{ph:?}");
+        assert!(cc.titlebar_client(r.x + 10, r.y + 10));
+        assert!(!cc.titlebar_client(r.x - 20, r.y + 10), "beside it: still a caption");
+        assert!(cc.mouse_move(r.x + 10, r.y + 10, &cx));
+        assert!(cc.text_cursor());
+        assert!(cc.mouse_down(r.x + 10, r.y + 10, &cx));
+        cc.key(&Key::Paste("RAID".into()), &cx);
+        assert_eq!(cc.inbox.query().text.as_deref(), Some("RAID"));
+        // Another page: none.
+        cc.go(0, later);
+        let _ = cc.paint(&cx_at(&m, later + Duration::from_millis(500)), &theme, false);
+        assert!(!cc.titlebar_client(r.x + 10, r.y + 10));
+    }
+
+    /// "Find a setting" (Tor ui-design §5.2): the Settings page's title-bar box searches
+    /// the labels of every settings page; a result opens its page with the row highlighted.
+    #[test]
+    fn find_a_setting_from_the_title_bar() {
+        let t0 = Instant::now();
+        let m = ApproxMeasure { dpi: 96 };
+        let theme = Theme::new(true, Accent::default());
+        let mut cc = ControlCenter::new(Lang::Zh, ServiceView::default(), 0);
+        cc.show_settings(t0);
+        let later = t0 + Duration::from_millis(500);
+        let cx = cx_at(&m, later);
+        let f = cc.paint(&cx, &theme, false);
+        let r = cc.find.field.expect("a title-bar search box on Settings");
+        assert!(r.bottom() <= 0, "{r:?}");
+        assert!(f.ops.iter().any(|o| matches!(o, Op::Text(t) if t.text == "尋找設定")));
+        assert!(cc.titlebar_client(r.x + 10, r.y + 10));
+        assert!(cc.mouse_move(r.x + 10, r.y + 10, &cx));
+        assert!(cc.text_cursor());
+        cc.mouse_down(r.x + 10, r.y + 10, &cx);
+        cc.mouse_up(r.x + 10, r.y + 10, &cx);
+        assert!(cc.find.focus);
+        // No index until something is typed.
+        assert!(cc.find.index.is_none());
+        cc.key(&Key::Paste("ntp".into()), &cx);
+        {
+            let idx = cc.find.index.as_ref().expect("built on the first query");
+            let has = |label: &str, sub: SetSub| idx.iter().any(|e| e.label == label && e.sub == sub);
+            assert!(has("時間服務（NTP）", SetSub::Ntp), "{idx:?}");
+            assert!(has("剩餘時間校正", SetSub::Ups));
+            assert!(has("防止放大攻擊", SetSub::Guard));
+            assert!(has("語言", SetSub::Home));
+        }
+        assert!(!cc.find.hits().is_empty());
+        // The panel hangs below the title bar and takes the clicks there.
+        let _ = cc.paint(&cx, &theme, false);
+        let panel = cc.find.panel_rect(96).expect("results panel");
+        assert!(panel.y >= r.bottom());
+        assert!(cc.titlebar_client(panel.x + 20, panel.y + 20) || panel.y + 20 >= 0);
+        assert!(matches!(cc.hit(panel.x + 20, panel.y + 20, &cx), Some(Hit::FindRow(0))));
+        // Clearing the query drops the index (rebuilt from the data next time).
+        cc.key(&Key::Escape, &cx);
+        assert!(cc.find.index.is_none() && cc.find.query().is_empty());
+        // Enter opens the selected result: its page, the query cleared, the row highlighted
+        // and scrolled into the middle of the view.
+        cc.key(&Key::Paste("剩餘時間校正".into()), &cx);
+        cc.key(&Key::Enter, &cx);
+        assert_eq!(cc.page(), Page::Settings);
+        assert_eq!(cc.set_sub, SetSub::Ups);
+        assert!(cc.find.query().is_empty());
+        let (rect, at) = cc.ups_set.form().highlight.expect("highlighted");
+        assert_eq!(at, later);
+        assert!(cc.animating(later + Duration::from_millis(1500)));
+        let _ = rect;
+        // A click on a result does the same (on release).
+        cc.find.focus = true;
+        cc.key(&Key::Paste("防止放大".into()), &cx);
+        let _ = cc.paint(&cx, &theme, false);
+        let panel = cc.find.panel_rect(96).expect("results panel");
+        let (px, py) = (panel.x + 30, panel.y + 20);
+        cc.mouse_down(px, py, &cx);
+        assert_eq!(cc.set_sub, SetSub::Ups, "acts on release");
+        cc.mouse_up(px, py, &cx);
+        assert_eq!(cc.set_sub, SetSub::Guard);
+        assert!(cc.guard.form().highlight.is_some());
+        // Other pages have no settings search.
+        cc.go(0, later);
+        let _ = cc.paint(&cx_at(&m, later + Duration::from_millis(500)), &theme, false);
+        assert!(cc.find.field.is_none());
+    }
+
+    /// (alpha of the darkest black rectangle, y of the dialog's shadow) of a paint.
+    fn dialog_state(f: &Frame) -> (f32, Option<i32>) {
+        let scrim = f
+            .ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::Rect { color: 0, alpha, .. } => Some(*alpha),
+                _ => None,
+            })
+            .fold(0.0f32, f32::max);
+        let shadow = f.ops.iter().find_map(|o| match o {
+            Op::Shadow { rect, .. } => Some(rect.y),
+            _ => None,
+        });
+        (scrim, shadow)
+    }
+
+    /// Tor ui-design §6.8: a dialog fades in over 160 ms (scrim too) while rising 18 px on a
+    /// critically damped spring; opening it again replays.
+    #[test]
+    fn dialog_fades_in_and_rises_each_time_it_opens() {
+        use crate::receivers::{Dlg, RHit};
+        let t0 = Instant::now();
+        let m = ApproxMeasure { dpi: 96 };
+        let theme = Theme::new(true, Accent::default());
+        let mut cc = ControlCenter::new(Lang::Zh, ServiceView::default(), 0);
+        cc.show_settings(t0);
+        cc.open_settings(SetSub::Smtp, t0);
+        let ms = |n: u64| Duration::from_millis(n);
+        let t1 = t0 + ms(2000);
+        let closed = cc.paint(&cx_at(&m, t1), &theme, false);
+        assert_eq!(dialog_state(&closed).1, None);
+        cc.recv.click(RHit::Edit(Dlg::Smtp));
+        assert!(!cc.animating(t1) || cc.page_in.done(t1));
+        let first = cc.paint(&cx_at(&m, t1), &theme, false);
+        let (a0, y0) = dialog_state(&first);
+        assert!(a0 < 0.01, "scrim starts clear: {a0}");
+        assert!(cc.animating(t1 + ms(50)), "repaint timer keeps running");
+        let mid = cc.paint(&cx_at(&m, t1 + ms(80)), &theme, false);
+        let (am, ym) = dialog_state(&mid);
+        let end = cc.paint(&cx_at(&m, t1 + ms(1500)), &theme, false);
+        let (a1, y1) = dialog_state(&end);
+        assert!((a1 - widgets::scrim_alpha(&theme)).abs() < 1e-6, "full scrim at rest");
+        assert!(am > a0 && am < a1, "{a0} {am} {a1}");
+        assert_eq!(y0.unwrap() - y1.unwrap(), 18, "starts 18 px below");
+        let risen = y0.unwrap() - ym.unwrap();
+        assert!(risen > 0 && risen < 18, "rising: {risen}");
+        assert!(!cc.animating(t1 + ms(1500)));
+        // Close and open again: it plays again.
+        cc.recv.click(RHit::Cancel);
+        let t2 = t1 + ms(3000);
+        cc.paint(&cx_at(&m, t2), &theme, false);
+        cc.recv.click(RHit::Edit(Dlg::Smtp));
+        let again = cc.paint(&cx_at(&m, t2 + ms(1)), &theme, false);
+        assert!(dialog_state(&again).0 < 0.01);
+        assert_eq!(dialog_state(&again).1.unwrap() - y1.unwrap(), 18);
+    }
+
+    /// x of every text below the title (the page content) in a paint, sorted, no repeats.
+    fn content_xs(f: &Frame) -> Vec<i32> {
+        let mut v: Vec<i32> = f
+            .ops
+            .iter()
+            .filter_map(|o| match o {
+                // Right of the 220 px rail.
+                Op::Text(t) if t.font != Font::Hero && t.rect.x >= 220 => Some(t.rect.x),
+                _ => None,
+            })
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// x of every page-title ("Hero") text in a paint.
+    fn title_xs(f: &Frame) -> Vec<i32> {
+        f.ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::Text(t) if t.font == Font::Hero => Some(t.rect.x),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Tor ui-design §5.2: going into a settings area slides the content in from the right
+    /// (the old page leaves to the left) by page width + 40 on a critical spring; going back
+    /// is the reverse; both pages are drawn while it runs.
+    #[test]
+    fn settings_subpages_slide_horizontally() {
+        let t0 = Instant::now();
+        let ms = |t: Instant, n: u64| t + Duration::from_millis(n);
+        let m = ApproxMeasure { dpi: 96 };
+        let theme = Theme::new(true, Accent::default());
+        let mut cc = ControlCenter::new(Lang::Zh, ServiceView::default(), 0);
+        cc.show_settings(t0);
+        let t1 = ms(t0, 3000);
+        let rest = cc.paint(&cx_at(&m, t1), &theme, false);
+        let home = content_xs(&rest);
+        let home_title = title_xs(&rest);
+        assert_eq!(home_title.len(), 1);
+        let left = *home.iter().min().unwrap();
+        let dist = 1140 - 220 + 40;
+        // In: the area comes from the right, Home leaves to the left.
+        cc.open_settings(SetSub::Smtp, t1);
+        assert!(cc.animating(t1));
+        let f = cc.paint(&cx_at(&m, t1), &theme, false);
+        let start = content_xs(&f);
+        assert!(start.contains(&left), "the old page is still where it was");
+        assert!(
+            start.iter().any(|x| *x >= left + dist - 1),
+            "the new one a page + 40 px right: {start:?}"
+        );
+        // The breadcrumb is the new trail, already in place: it does not slide.
+        let trail = title_xs(&f);
+        assert_eq!(trail.len(), 3, "{trail:?}");
+        let mid = cc.paint(&cx_at(&m, ms(t1, 120)), &theme, false);
+        assert_eq!(title_xs(&mid), trail);
+        let mid = content_xs(&mid);
+        assert!(
+            !mid.contains(&left),
+            "the old page moved (left, off the panel): {mid:?}"
+        );
+        assert!(
+            mid.iter().any(|x| *x > left && *x < left + dist),
+            "the new one on its way: {mid:?}"
+        );
+        let t2 = ms(t1, 3000);
+        assert!(!cc.animating(t2));
+        let rest = cc.paint(&cx_at(&m, t2), &theme, false);
+        assert_eq!(title_xs(&rest), trail);
+        let area = content_xs(&rest);
+        assert!(area.iter().all(|x| *x >= left && *x < left + dist), "{area:?}");
+        // Back: the reverse; the trail is Home's at once.
+        cc.back(t2);
+        let f = cc.paint(&cx_at(&m, t2), &theme, false);
+        let start = content_xs(&f);
+        // Home starts off the panel to the left; the area is still where it was.
+        assert_eq!(start, area);
+        let mid = content_xs(&cc.paint(&cx_at(&m, ms(t2, 120)), &theme, false));
+        assert_ne!(mid, area, "both on their way");
+        assert_eq!(title_xs(&f), home_title);
+        let t3 = ms(t2, 3000);
+        assert_eq!(content_xs(&cc.paint(&cx_at(&m, t3), &theme, false)), home);
+        // Switching rail pages slides nothing.
+        cc.go(1, t3);
+        let sw = title_xs(&cc.paint(&cx_at(&m, t3), &theme, false));
+        assert_eq!(sw.len(), 1);
+    }
+
     /// The back arrow is "previous page": back along the links that were followed.
     #[test]
     fn back_returns_to_the_previous_page() {
@@ -1324,8 +1958,8 @@ mod tests {
         let net = PAGES.iter().position(|p| *p == Page::Network).unwrap();
         cc.go(net, t0);
         let panel = Rect::new(200, 0, 900, 800);
-        assert!(cc.back_rect(panel, 96).is_some(), "arrow on a page reached by a link");
-        assert!(cc.crumb_rect(panel, 96).is_none());
+        let m = ApproxMeasure { dpi: 96 };
+        assert_eq!(cc.crumbs(panel, 96, &m).len(), 2, "a trail on a page reached by a link");
         cc.back(t0);
         assert_eq!((cc.page(), cc.set_sub), (Page::Settings, SetSub::Guard));
         cc.back(t0);
@@ -1338,6 +1972,79 @@ mod tests {
         cc.go(net, t0);
         cc.show_settings(t0);
         assert!(cc.history.is_empty());
+    }
+
+    /// Doc §7.4: no back arrow; "page › middle › current", at most three levels, the upper
+    /// names clickable.
+    #[test]
+    fn breadcrumbs_replace_the_back_arrow() {
+        let t0 = Instant::now();
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(220, 0, 900, 800);
+        let labels = |cc: &ControlCenter| {
+            cc.crumbs(panel, 96, &m)
+                .into_iter()
+                .map(|(_, t, up)| (t, up))
+                .collect::<Vec<_>>()
+        };
+        let mut cc = ControlCenter::new(Lang::Zh, ServiceView::default(), 0);
+        cc.show_settings(t0);
+        assert_eq!(labels(&cc), vec![("設定".to_string(), false)], "a plain title");
+        cc.remember();
+        cc.open_settings(SetSub::Guard, t0);
+        assert_eq!(
+            labels(&cc),
+            vec![
+                ("設定".to_string(), true),
+                (SetSub::Guard.title(Lang::Zh).to_string(), false)
+            ]
+        );
+        // Guard → Senders through a link: three levels; the middle one goes back to Guard.
+        cc.remember();
+        cc.open_settings(SetSub::Senders, t0);
+        let cr = cc.crumbs(panel, 96, &m);
+        assert_eq!(cr.len(), 3);
+        assert_eq!(cr[1].1, SetSub::Guard.title(Lang::Zh));
+        assert!(
+            cr[0].0.right() < cr[1].0.x && cr[1].0.right() < cr[2].0.x,
+            "left to right"
+        );
+        let mid = cr[1].0;
+        let cx = Cx {
+            shift: false,
+            w: 1140,
+            h: 860,
+            dpi: 96,
+            measure: &m,
+            now: t0,
+        };
+        assert_eq!(cc.hit(mid.x + 4, mid.y + 8, &cx), Some(Hit::Crumb(1)));
+        assert_eq!(
+            cc.hit(cr[2].0.x + 4, cr[2].0.y + 8, &cx),
+            None,
+            "the current page is not a link"
+        );
+        cc.crumb(1, t0);
+        assert_eq!(cc.set_sub, SetSub::Guard);
+        // The first level goes all the way up and forgets the trail.
+        cc.crumb(0, t0);
+        assert_eq!((cc.page(), cc.set_sub), (Page::Settings, SetSub::Home));
+        assert!(cc.history.is_empty());
+        // A page reached through a link: "previous › current".
+        cc.remember();
+        cc.open_settings(SetSub::Guard, t0);
+        cc.remember();
+        let net = PAGES.iter().position(|p| *p == Page::Network).unwrap();
+        cc.go(net, t0);
+        assert_eq!(
+            labels(&cc),
+            vec![
+                (SetSub::Guard.title(Lang::Zh).to_string(), true),
+                (Page::Network.label(Lang::Zh).to_string(), false)
+            ]
+        );
+        cc.crumb(0, t0);
+        assert_eq!((cc.page(), cc.set_sub), (Page::Settings, SetSub::Guard));
     }
 
     #[test]
@@ -1372,7 +2079,10 @@ mod tests {
         assert_eq!(cc.page(), Page::Notifications);
         assert!(matches!(cc.take_commands().as_slice(), [UiCommand::Load(_)]));
         assert!(cc.animating(t0 + Duration::from_millis(50)));
-        assert!(!cc.animating(t0 + Duration::from_millis(400)));
+        assert!(
+            !cc.animating(t0 + Duration::from_millis(1000)),
+            "the indicator spring has settled"
+        );
     }
 
     #[test]

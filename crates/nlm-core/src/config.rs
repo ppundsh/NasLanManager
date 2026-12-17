@@ -13,6 +13,8 @@ pub struct AppConfig {
     pub syslog: SyslogConfig,
     pub snmp: SnmpConfig,
     pub webhook: WebhookConfig,
+    /// Time server for the NAS (NTP).
+    pub ntp: NtpConfig,
     /// Rules and channels for forwarding (M5).
     pub forward: crate::forward::ForwardConfig,
     /// UPS monitoring through NUT (M6).
@@ -148,6 +150,24 @@ impl Default for WebhookConfig {
     }
 }
 
+/// The time server (NTP, UDP `port`) the NAS can set its clock from: answers with this PC's
+/// clock (Windows keeps it right). Off by default.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NtpConfig {
+    pub enabled: bool,
+    pub port: u16,
+}
+
+impl Default for NtpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 123,
+        }
+    }
+}
+
 /// The SNMP trap receiver (M4): SNMPv1 / v2c traps and informs, and SNMPv3 traps, on UDP
 /// `port`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -252,6 +272,39 @@ impl AppConfig {
     /// The UDP port the trap receiver needs open, when it runs at all.
     pub fn snmp_port(&self) -> Option<u16> {
         (self.snmp.enabled && self.managed() && self.snmp.port != 0).then_some(self.snmp.port)
+    }
+
+    /// The UDP port the time server needs open, when it runs at all.
+    pub fn ntp_port(&self) -> Option<u16> {
+        (self.ntp.enabled && self.managed() && self.ntp.port != 0).then_some(self.ntp.port)
+    }
+
+    /// Two running receivers (or a receiver and DHCP) on the same UDP or TCP port: one of
+    /// them could not bind.
+    pub fn port_conflict(&self) -> Option<&'static str> {
+        let plain_syslog = self.syslog_port().filter(|_| !self.syslog.tls);
+        let udp = [
+            ("DHCP", self.managed().then_some(67)),
+            ("Syslog", plain_syslog),
+            ("SNMP", self.snmp_port()),
+            ("NTP", self.ntp_port()),
+        ];
+        let tcp = [
+            ("SMTP", self.smtp_port()),
+            ("Syslog", self.syslog_port()),
+            ("Webhook", self.webhook_port()),
+        ];
+        let clash = |list: &[(&str, Option<u16>)]| {
+            let ports: Vec<u16> = list.iter().filter_map(|(_, p)| *p).collect();
+            (1..ports.len()).any(|i| ports[..i].contains(&ports[i]))
+        };
+        if clash(&udp) {
+            Some("two receivers (or a receiver and DHCP, UDP 67) use the same UDP port")
+        } else if clash(&tcp) {
+            Some("two receivers use the same TCP port")
+        } else {
+            None
+        }
     }
 
     /// The TCP port the webhook receiver needs open, when it runs at all.
@@ -556,6 +609,38 @@ pub fn normalize_mac(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two receivers on one port: one of them (or DHCP) cannot bind. Refused when saving.
+    #[test]
+    fn receivers_need_distinct_ports() {
+        let mut c = AppConfig::default();
+        c.network.mode = NetworkMode::ManagedOnly;
+        c.ntp.enabled = true;
+        c.snmp.enabled = true;
+        c.syslog.enabled = true;
+        assert_eq!(c.port_conflict(), None);
+        c.ntp.port = 67;
+        assert!(c.port_conflict().is_some(), "UDP 67 is DHCP's");
+        c.ntp.port = 162;
+        assert!(c.port_conflict().is_some(), "NTP and SNMP");
+        c.ntp.port = 123;
+        c.syslog.port = 162;
+        assert!(c.port_conflict().is_some(), "syslog UDP and SNMP");
+        c.syslog.tls = true;
+        assert_eq!(c.port_conflict(), None, "TLS syslog has no UDP");
+        c.smtp.enabled = true;
+        c.smtp.port = 162;
+        assert!(c.port_conflict().is_some(), "TCP: syslog TLS and SMTP");
+        c.smtp.port = 25;
+        c.webhook.enabled = true;
+        c.webhook.port = 25;
+        assert!(c.port_conflict().is_some(), "TCP: SMTP and webhook");
+        // Not running (not managed): nothing binds.
+        c.network.mode = NetworkMode::default();
+        if !c.managed() {
+            assert_eq!(c.port_conflict(), None);
+        }
+    }
 
     #[test]
     fn mac_normalization() {

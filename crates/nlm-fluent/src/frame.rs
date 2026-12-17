@@ -17,19 +17,21 @@ pub fn set_cjk_ui(on: bool) {
 /// Text styles (doc §2 "字體").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Font {
-    /// Page title, 18 pt semibold.
+    /// Page title and breadcrumbs: 22 px (16.5 pt) semibold (Tor ui-design §3).
     Hero,
-    /// Section title, 14 pt semibold.
+    /// Section and dialog title: 19 px semibold.
     Section,
-    /// Window title, 14 pt semibold.
+    /// Window title: 19 px semibold.
     WindowTitle,
-    /// Card title, 11 pt semibold.
+    /// Card and group title: 15 px semibold.
     CardTitle,
-    /// Body, buttons, menus: 10 pt.
+    /// Row titles, buttons, menus: 13.5 px.
     Body,
-    /// Body semibold, 10 pt.
+    /// Body semibold, 13.5 px.
     BodyStrong,
-    /// Descriptions and status: 9 pt.
+    /// Buttons in a page's action row (Tor ui-design §6.5): 14.5 px.
+    Action,
+    /// Subtitles and status: 12 px.
     Caption,
     /// Segoe Fluent Icons at the given design-pixel size.
     Icon(u8),
@@ -44,11 +46,12 @@ impl Font {
             "Segoe UI Variable Text"
         };
         match self {
-            Font::Hero => (18.0, 600, ui),
-            Font::Section | Font::WindowTitle => (14.0, 600, ui),
-            Font::CardTitle => (11.0, 600, ui),
-            Font::Body => (10.0, 400, ui),
-            Font::BodyStrong => (10.0, 600, ui),
+            Font::Hero => (16.5, 600, ui),
+            Font::Section | Font::WindowTitle => (14.25, 600, ui),
+            Font::CardTitle => (11.25, 600, ui),
+            Font::Body => (10.125, 400, ui),
+            Font::BodyStrong => (10.125, 600, ui),
+            Font::Action => (10.875, 400, ui),
             Font::Caption => (9.0, 400, ui),
             // Icon sizes are pixels; 0.75 converts px to pt at 96 DPI.
             Font::Icon(px) => (px as f32 * 0.75, 400, "Segoe Fluent Icons"),
@@ -72,6 +75,8 @@ pub struct TextOp {
     pub align: Align,
     /// Single line, vertically centred, with an ellipsis when too long. Otherwise wraps.
     pub single_line: bool,
+    /// Opacity 0..=1 (page and dialog fade-ins, Tor ui-design §5.2).
+    pub alpha: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +137,9 @@ pub enum Op {
 #[derive(Debug, Default, Clone)]
 pub struct Frame {
     pub ops: Vec<Op>,
+    /// Where a dialog layer starts: (first op of its scrim, first op of its box). Lets the
+    /// host fade both and lift only the box (Tor ui-design §6.8).
+    pub overlay: Option<(usize, usize)>,
 }
 
 impl Frame {
@@ -299,6 +307,7 @@ impl Frame {
             color,
             align,
             single_line: true,
+            alpha: 1.0,
         }));
     }
 
@@ -314,6 +323,7 @@ impl Frame {
             color,
             align: Align::Left,
             single_line: false,
+            alpha: 1.0,
         }));
     }
 
@@ -374,7 +384,56 @@ impl Frame {
     }
 
     pub fn append(&mut self, other: Frame) {
+        let base = self.ops.len();
+        if let Some((a, b)) = other.overlay {
+            self.overlay = Some((a + base, b + base));
+        }
         self.ops.extend(other.ops);
+    }
+
+    /// Multiplies the opacity of every shape and text by `k` (0..=1): a fade-in. Blur and
+    /// clear operations are left alone.
+    pub fn fade(&mut self, k: f32) {
+        let k = k.clamp(0.0, 1.0);
+        if k >= 1.0 {
+            return;
+        }
+        for op in &mut self.ops {
+            match op {
+                Op::Rect { alpha, .. }
+                | Op::Circle { alpha, .. }
+                | Op::Stroke { alpha, .. }
+                | Op::Shadow { alpha, .. }
+                | Op::Polygon { alpha, .. } => *alpha *= k,
+                Op::RoundRect { alpha, border, .. } => {
+                    *alpha *= k;
+                    if let Some(b) = border {
+                        b.1 *= k;
+                    }
+                }
+                Op::Text(t) => t.alpha *= k,
+                Op::Clear { .. } | Op::Blur { .. } | Op::Clip(_) => {}
+            }
+        }
+    }
+
+    /// Splits off the dialog layer marked by [`Frame::overlay`] as (scrim ops, box ops); the
+    /// frame keeps what lies below it.
+    pub fn take_overlay(&mut self) -> Option<(Frame, Frame)> {
+        let (a, b) = self.overlay.take()?;
+        let (a, b) = (a.min(self.ops.len()), b.min(self.ops.len()));
+        let mut tail = self.ops.split_off(a);
+        let body = tail.split_off(b.saturating_sub(a).min(tail.len()));
+        Some((
+            Frame {
+                ops: tail,
+                overlay: None,
+            },
+            Frame {
+                ops: body,
+                overlay: None,
+            },
+        ))
     }
 }
 
@@ -435,5 +494,43 @@ impl Measure for ApproxMeasure {
             .map(|c| if c.is_ascii() { px * 0.55 } else { px })
             .sum::<f32>()
             .round() as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fade_scales_every_opacity() {
+        let mut f = Frame::default();
+        f.rect(Rect::new(0, 0, 4, 4), 0, 0.8);
+        f.round_rect(Rect::new(0, 0, 4, 4), 2.0, 0, 1.0, Some((0, 1.0)));
+        f.text(Rect::new(0, 0, 4, 4), "x", Font::Body, 0, Align::Left);
+        f.fade(0.5);
+        assert!(matches!(f.ops[0], Op::Rect { alpha, .. } if (alpha - 0.4).abs() < 1e-6));
+        assert!(matches!(
+            f.ops[1],
+            Op::RoundRect { alpha, border: Some((_, ba, _)), .. } if alpha == 0.5 && ba == 0.5
+        ));
+        assert!(matches!(&f.ops[2], Op::Text(t) if t.alpha == 0.5));
+        f.fade(2.0);
+        assert!(matches!(&f.ops[2], Op::Text(t) if t.alpha == 0.5), "never brightens");
+    }
+
+    #[test]
+    fn overlay_marks_survive_append_and_split() {
+        let mut page = Frame::default();
+        page.rect(Rect::new(0, 0, 1, 1), 0, 1.0);
+        let mut inner = Frame::default();
+        inner.rect(Rect::new(0, 0, 1, 1), 1, 1.0);
+        inner.overlay = Some((1, 2));
+        inner.rect(Rect::new(0, 0, 1, 1), 2, 1.0);
+        inner.rect(Rect::new(0, 0, 1, 1), 3, 1.0);
+        page.append(inner);
+        assert_eq!(page.overlay, Some((2, 3)));
+        let (scrim, body) = page.take_overlay().unwrap();
+        assert_eq!((page.ops.len(), scrim.ops.len(), body.ops.len()), (2, 1, 1));
+        assert!(page.take_overlay().is_none());
     }
 }

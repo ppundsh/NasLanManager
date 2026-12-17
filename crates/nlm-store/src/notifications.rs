@@ -190,11 +190,12 @@ impl Store {
         if let Some(b) = q.before_id {
             arg(&mut sql, " AND id < ?", Value::Integer(b));
         }
-        arg(
-            &mut sql,
-            " ORDER BY id DESC LIMIT ?",
-            Value::Integer(q.limit.clamp(1, 1000) as i64),
-        );
+        if q.unread_first {
+            sql.push_str(" ORDER BY is_read ASC, id DESC");
+        } else {
+            sql.push_str(" ORDER BY id DESC");
+        }
+        arg(&mut sql, " LIMIT ?", Value::Integer(q.limit.clamp(1, 1000) as i64));
         let mut stmt = self.conn().prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(p), row_to_notification)?;
         let mut out = Vec::new();
@@ -289,6 +290,8 @@ impl Store {
         let mut q = q.clone();
         q.limit = 1000;
         q.before_id = None;
+        // Paging by id needs plain newest-first order.
+        q.unread_first = false;
         let mut out = Vec::new();
         loop {
             let page = self.list_notifications(&q)?;
@@ -377,6 +380,54 @@ mod tests {
             dedupe_key: key.map(Into::into),
             received_at: at,
         }
+    }
+
+    /// The inbox lists unread notifications first, newest first within each group; the
+    /// limit keeps unread ones even when many newer ones were read.
+    #[test]
+    fn unread_first() {
+        let (_t, s) = store("unread-first");
+        let ids: Vec<i64> = (0..6)
+            .map(|i| {
+                s.insert_notification(note(&format!("n{i}"), Severity::Info, i, None), 0)
+                    .unwrap()
+                    .id()
+            })
+            .collect();
+        s.set_read(&[ids[3], ids[4], ids[5]], true, 10).unwrap();
+        let q = |unread_first| Query {
+            unread_first,
+            limit: 4,
+            ..Default::default()
+        };
+        let got: Vec<i64> = s.list_notifications(&q(true)).unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(got, vec![ids[2], ids[1], ids[0], ids[5]]);
+        let plain: Vec<i64> = s.list_notifications(&q(false)).unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(plain, vec![ids[5], ids[4], ids[3], ids[2]]);
+    }
+
+    /// The inbox query lists unread first; bulk actions must still reach every match once.
+    #[test]
+    fn matching_ids_ignore_unread_first() {
+        let (_t, s) = store("bulk-unread");
+        let ids: Vec<i64> = (0..1300)
+            .map(|i| {
+                s.insert_notification(note("x", Severity::Info, i, None), 0)
+                    .unwrap()
+                    .id()
+            })
+            .collect();
+        // Unread: the oldest 1100; read: the newest 200.
+        s.set_read(&ids[1100..], true, 10).unwrap();
+        let q = Query {
+            unread_first: true,
+            ..Default::default()
+        };
+        let mut got = s.matching_ids(&q).unwrap();
+        assert_eq!(got.len(), 1300, "every match, no duplicates");
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), 1300);
     }
 
     #[test]

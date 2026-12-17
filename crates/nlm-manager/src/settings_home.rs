@@ -23,9 +23,39 @@ pub enum SetSub {
     Nas,
     Ups,
     Guard,
+    /// The time server (NTP).
+    Ntp,
 }
 
 impl SetSub {
+    /// Every area, in the order of the Settings page.
+    pub const ALL: [SetSub; 11] = [
+        SetSub::Home,
+        SetSub::Senders,
+        SetSub::Smtp,
+        SetSub::Syslog,
+        SetSub::Snmp,
+        SetSub::Webhook,
+        SetSub::Retention,
+        SetSub::Nas,
+        SetSub::Ups,
+        SetSub::Ntp,
+        SetSub::Guard,
+    ];
+
+    /// The group the area is listed under on the Settings page.
+    pub fn group(self, l: Lang) -> &'static str {
+        match self {
+            SetSub::Home => tr(l, "一般", "General"),
+            SetSub::Senders | SetSub::Smtp | SetSub::Syslog | SetSub::Snmp | SetSub::Webhook => {
+                tr(l, "通知接收", "Receiving notifications")
+            }
+            SetSub::Retention => tr(l, "通知中心", "Notification center"),
+            SetSub::Nas | SetSub::Ups | SetSub::Ntp => tr(l, "裝置", "Devices"),
+            SetSub::Guard => tr(l, "安全", "Security"),
+        }
+    }
+
     pub fn title(self, l: Lang) -> &'static str {
         match self {
             SetSub::Home => tr(l, "設定", "Settings"),
@@ -38,6 +68,7 @@ impl SetSub {
             SetSub::Nas => tr(l, "NAS 連線", "NAS connection"),
             SetSub::Ups => tr(l, "UPS 與自動關機", "UPS and shutdown"),
             SetSub::Guard => tr(l, "網路防護", "Network protection"),
+            SetSub::Ntp => tr(l, "時間服務（NTP）", "Time server (NTP)"),
         }
     }
 }
@@ -132,7 +163,7 @@ impl FormPage for SettingsHome {
         v.push(El::Text(
             Rect::new(x, y, cw, s(22)),
             tr(l, "一般", "General").into(),
-            Font::BodyStrong,
+            Font::CardTitle,
             Tone::Primary,
         ));
         y += s(30);
@@ -158,22 +189,19 @@ impl FormPage for SettingsHome {
             ),
         ];
         for (i, (icon, title, desc)) in general.into_iter().enumerate() {
-            let r = Rect::new(x, y, cw, s(68));
+            let r = Rect::new(x, y, cw, s(m::NAV_CARD_H));
             v.push(El::Card(r));
             v.push(El::Glyph(
-                Rect::new(x + s(18), y + s(22), s(24), s(24)),
+                Rect::new(x + s(28) - s(12), y + s(20), s(24), s(24)),
                 icon,
-                16,
+                20,
                 Tone::Primary,
             ));
+            let title_r = Rect::new(x + s(56), y + s(12), cw - s(320), s(22));
+            crate::form::label(title, title_r);
+            v.push(El::Text(title_r, title.into(), Font::Body, Tone::Primary));
             v.push(El::Text(
-                Rect::new(x + s(60), y + s(13), cw - s(320), s(22)),
-                title.into(),
-                Font::Body,
-                Tone::Primary,
-            ));
-            v.push(El::Text(
-                Rect::new(x + s(60), y + s(36), cw - s(320), s(20)),
+                Rect::new(x + s(56), y + s(33), cw - s(320), s(20)),
                 desc.into(),
                 Font::Caption,
                 Tone::Secondary,
@@ -181,7 +209,7 @@ impl FormPage for SettingsHome {
             if i == 0 {
                 let label = prefs::choice_label(self.prefs.language, l);
                 let tw = nlm_fluent::flyout::trigger_width(&label, dpi, ms).max(s(180));
-                let trig = Rect::new(x + cw - s(18) - tw, y + s(18), tw, s(32));
+                let trig = Rect::new(x + cw - s(30) - tw, y + s(18), tw, s(28));
                 v.push(El::Trigger(trig, HomeHit::LangMenu, label, self.lang_menu));
                 if self.lang_menu {
                     let sel = prefs::CHOICES
@@ -205,7 +233,7 @@ impl FormPage for SettingsHome {
             } else {
                 let on = self.prefs.autostart;
                 v.push(El::Text(
-                    Rect::new(x + cw - s(170), y + s(24), s(60), s(20)),
+                    Rect::new(x + cw - s(30) - s(40) - s(70), y + s(22), s(60), s(20)),
                     if on {
                         tr(l, "開啟", "On")
                     } else {
@@ -216,17 +244,17 @@ impl FormPage for SettingsHome {
                     Tone::Primary,
                 ));
                 v.push(El::Toggle(
-                    Rect::new(x + cw - s(18) - s(40), y + s(24), s(40), s(20)),
+                    Rect::new(x + cw - s(30) - s(40), y + s(22), s(40), s(20)),
                     HomeHit::Autostart,
                     on,
                     true,
                 ));
             }
-            y = r.bottom() + s(4);
+            y = r.bottom() + s(m::NAV_CARD_GAP);
         }
         y += s(14);
         // (area, icon, description, group title before it)
-        let rows: [(SetSub, char, &str, Option<&str>); 9] = [
+        let rows: [(SetSub, char, &str, Option<&str>); 10] = [
             (
                 SetSub::Senders,
                 '\u{E72E}',
@@ -284,6 +312,12 @@ impl FormPage for SettingsHome {
                 None,
             ),
             (
+                SetSub::Ntp,
+                '\u{E823}',
+                tr(l, "讓 NAS 向這台電腦對時", "The NAS sets its clock from this PC"),
+                None,
+            ),
+            (
                 SetSub::Guard,
                 '\u{EA18}',
                 tr(
@@ -302,44 +336,41 @@ impl FormPage for SettingsHome {
                 v.push(El::Text(
                     Rect::new(x, y, cw, s(22)),
                     g.into(),
-                    Font::BodyStrong,
+                    Font::CardTitle,
                     Tone::Primary,
                 ));
                 y += s(30);
             }
-            let r = Rect::new(x, y, cw, s(68));
+            let r = Rect::new(x, y, cw, s(m::NAV_CARD_H));
             v.push(El::Card(r));
             v.push(El::Row(r, HomeHit::Open(sub), true));
             v.push(El::Glyph(
-                Rect::new(x + s(18), y + s(22), s(24), s(24)),
+                Rect::new(x + s(28) - s(12), y + s(20), s(24), s(24)),
                 icon,
-                16,
+                20,
                 Tone::Primary,
             ));
-            v.push(El::Text(
-                Rect::new(x + s(60), y + s(13), cw - s(120), s(22)),
-                sub.title(l).into(),
-                Font::Body,
-                Tone::Primary,
-            ));
+            let title_r = Rect::new(x + s(56), y + s(12), cw - s(120), s(22));
+            crate::form::label(sub.title(l), title_r);
+            v.push(El::Text(title_r, sub.title(l).into(), Font::Body, Tone::Primary));
             let (summary, tone) = self
                 .summary
                 .get(&sub)
                 .cloned()
                 .unwrap_or_else(|| (desc.to_string(), Tone::Secondary));
             v.push(El::Text(
-                Rect::new(x + s(60), y + s(36), cw - s(120), s(20)),
+                Rect::new(x + s(56), y + s(33), cw - s(120), s(20)),
                 summary,
                 Font::Caption,
                 tone,
             ));
             v.push(El::Glyph(
-                Rect::new(x + cw - s(40), y + s(23), s(22), s(22)),
+                Rect::new(x + cw - s(24) - s(11), y + s(21), s(22), s(22)),
                 CHEVRON_RIGHT,
                 10,
                 Tone::Secondary,
             ));
-            y = r.bottom() + s(4);
+            y = r.bottom() + s(m::NAV_CARD_GAP);
         }
         // The menu last, above everything.
         v.extend(menu);
@@ -364,7 +395,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(rows.len(), 9);
+        assert_eq!(rows.len(), 10);
+        assert!(rows.contains(&SetSub::Ntp));
         assert_eq!(rows[0], SetSub::Senders);
         p.click(HomeHit::Open(SetSub::Ups));
         assert_eq!(p.goto, Some(SetSub::Ups));
@@ -398,5 +430,36 @@ mod tests {
                 false
             ))
         );
+    }
+
+    /// Doc §7.5: navigation cards 64 high, 4 apart; icon centred 28 from the left, text at 56;
+    /// the chevron 24 from the right edge.
+    #[test]
+    fn navigation_cards_follow_the_spec() {
+        let p = SettingsHome::new(Lang::Zh);
+        let m = ApproxMeasure { dpi: 96 };
+        let (els, _) = p.build(Rect::new(220, 0, 920, 700), 96, &m);
+        let cards: Vec<Rect> = els
+            .iter()
+            .filter_map(|e| match e {
+                El::Row(r, HomeHit::Open(_), true) => Some(*r),
+                _ => None,
+            })
+            .collect();
+        assert!(cards.iter().all(|r| r.h == 64), "{cards:?}");
+        assert_eq!(cards[1].y - cards[0].bottom(), 4);
+        let c = cards[0];
+        let icon = els
+            .iter()
+            .find_map(|e| match e {
+                El::Glyph(r, ..) if r.y >= c.y && r.bottom() <= c.bottom() && r.x < c.x + 50 => Some(*r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(icon.x + icon.w / 2, c.x + 28);
+        assert!(els
+            .iter()
+            .any(|e| matches!(e, El::Text(r, ..) if r.x == c.x + 56 && r.y >= c.y && r.y < c.bottom())));
+        assert!(els.iter().any(|e| matches!(e, El::Glyph(r, g, ..) if *g == CHEVRON_RIGHT && r.y >= c.y && r.y < c.bottom() && c.right() - (r.x + r.w / 2) == 24)));
     }
 }

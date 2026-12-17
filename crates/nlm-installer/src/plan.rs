@@ -35,7 +35,7 @@ pub const KNOWN_FILES: [&str; 6] = [
 
 /// Install folder: system only writable (the service runs as LocalSystem from here, so a
 /// user-writable folder would be a privilege escalation). Users may read and execute.
-pub const INSTALL_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+pub const INSTALL_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -143,9 +143,31 @@ pub fn check_dir(dir: &Path, existing_entries: Option<&[String]>) -> Option<&'st
     match existing_entries {
         None => None,
         Some([]) => None,
-        Some(e) if e.iter().any(|n| n.eq_ignore_ascii_case(SERVICE_EXE)) => None,
-        Some(_) => Some("the folder is not empty and holds no NasLanManager installation"),
+        Some(e) if !e.iter().any(|n| n.eq_ignore_ascii_case(SERVICE_EXE)) => {
+            Some("the folder is not empty and holds no NasLanManager installation")
+        }
+        // Only our own files (and the `<file>.<pid>.old` left by a locked one): anything else
+        // stays with its own owner and permissions, and a DLL next to the service would be
+        // loaded by SYSTEM.
+        Some(e) if !e.iter().all(|n| is_our_file(n)) => {
+            Some("the folder holds files that are not part of NasLanManager")
+        }
+        Some(_) => None,
     }
+}
+
+/// A file the installer itself puts into the install folder.
+fn is_our_file(name: &str) -> bool {
+    let known = |n: &str| KNOWN_FILES.iter().any(|k| k.eq_ignore_ascii_case(n));
+    if known(name) {
+        return true;
+    }
+    // `<known>.<pid>.old` (see `replace_file`).
+    let lower = name.to_ascii_lowercase();
+    lower
+        .strip_suffix(".old")
+        .and_then(|r| r.rsplit_once('.'))
+        .is_some_and(|(base, pid)| !pid.is_empty() && pid.bytes().all(|c| c.is_ascii_digit()) && known(base))
 }
 
 /// `Size in KiB` for the "Installed apps" list.
@@ -205,6 +227,14 @@ pub fn yyyymmdd(unix: i64, offset: i64) -> String {
 mod tests {
     use super::*;
 
+    /// The install folder is owned by Administrators, not by whoever created it: an owner
+    /// may always rewrite the ACL, so a user-made folder given with --dir would stay theirs.
+    #[test]
+    fn install_folder_owner_is_administrators() {
+        assert!(INSTALL_DIR_SDDL.starts_with("O:BA"), "{INSTALL_DIR_SDDL}");
+        assert!(INSTALL_DIR_SDDL.contains("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+    }
+
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
     }
@@ -245,7 +275,18 @@ mod tests {
         let dir = Path::new(base);
         assert_eq!(check_dir(dir, None), None);
         assert_eq!(check_dir(dir, Some(&[])), None);
-        assert_eq!(check_dir(dir, Some(&v(&["NLM-SERVICE.EXE", "x.old"]))), None);
+        assert_eq!(
+            check_dir(
+                dir,
+                Some(&v(&["NLM-SERVICE.EXE", "nlm-manager.exe.4242.old", "LICENSE"]))
+            ),
+            None
+        );
+        // A folder prepared by someone else: a dummy service plus a DLL the SYSTEM service
+        // would load from its own folder.
+        assert!(check_dir(dir, Some(&v(&["nlm-service.exe", "version.dll"]))).is_some());
+        assert!(check_dir(dir, Some(&v(&["nlm-service.exe", "x.old"]))).is_some());
+        assert!(check_dir(dir, Some(&v(&["nlm-service.exe", "evil.dll.1.old"]))).is_some());
         assert!(check_dir(dir, Some(&v(&["photos"]))).is_some());
         assert!(check_dir(Path::new("relative"), None).is_some());
         let root = if cfg!(windows) { r"C:\" } else { "/" };

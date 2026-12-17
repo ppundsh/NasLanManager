@@ -6,9 +6,9 @@
 
 use crate::bridge::{ConfigChange, UiCommand, UiEvent, UpsView};
 use crate::form::{
-    begin_card, begin_dialog, bounds, bw, card_header, chart_probe, donut, duration, end_card, end_dialog, field_row,
-    header_mid, row_label, seam, time_chart, value_rows, Built, El, Form, FormPage, Series, Tone, CHEVRON_DOWN,
-    CHEVRON_UP,
+    begin_card, begin_dialog, bounds, bw, card_header, chart_probe, donut, duration, end_card, end_dialog, event_icons,
+    event_markers, field_row, fold_begin, fold_end, header_mid, row_label, seam, time_chart, value_rows, Built, El,
+    Form, FormPage, Series, Tone,
 };
 use crate::inbox::{civil, full_time};
 use crate::text::{tr, Lang};
@@ -67,6 +67,8 @@ pub enum UpsHit {
     TestKind(bool),
     /// A history chart was clicked: zoom in there.
     Zoom,
+    /// Forget the learned runtime (new battery; elevated).
+    ResetCalibration,
 }
 
 /// The settings cards.
@@ -90,6 +92,9 @@ fn parse_hhmm(s: &str) -> Option<u16> {
 /// QNAP's network UPS (NUT) account: what its slaves log in with.
 const QNAP_USER: &str = "admin";
 const QNAP_PASSWORD: &str = "123456";
+
+/// History lines as drawn, as fractions of their chart (two charts × two series).
+type Shapes = Vec<Vec<(f32, f32)>>;
 
 const RANGES: [u32; 6] = [1, 6, 24, 168, 720, 8760];
 /// The live trend shows the last hour: what the history already has, then every poll.
@@ -144,6 +149,12 @@ pub struct UpsPage {
     zoom: Option<(i64, i64)>,
     /// Where the history charts are drawn: (x, width, t0, t1), for the zoom drag.
     chart_at: std::cell::Cell<Option<(i32, i32, i64, i64)>>,
+    /// The history lines as last drawn (fractions of the chart; two charts × two series).
+    shown: std::cell::RefCell<Shapes>,
+    /// Their shape when the range was changed, until the new history arrives.
+    morph_from: Option<Shapes>,
+    /// The lines rearranging from that shape since then (Tor ui-design §5.5).
+    morph: Option<(std::time::Instant, Shapes)>,
     /// A drag across a history chart: (x where it started, x now), window coordinates.
     select: Option<(i32, i32)>,
     commands: Option<Result<Vec<String>, String>>,
@@ -188,6 +199,9 @@ impl UpsPage {
             events_view: std::cell::Cell::new(None),
             zoom: None,
             chart_at: std::cell::Cell::new(None),
+            shown: std::cell::RefCell::new(Vec::new()),
+            morph_from: None,
+            morph: None,
             select: None,
             commands: None,
             ran: None,
@@ -432,7 +446,15 @@ impl UpsPage {
                     v.status = *st;
                 }
             }
-            UiEvent::UpsHistory(s, st) => self.history = Some((s, st)),
+            UiEvent::UpsHistory(s, st) => {
+                self.history = Some((s, st));
+                // A new range: the lines drawn now rearrange into the new ones.
+                if let Some(from) = self.morph_from.take() {
+                    let now = self.form.clock.unwrap_or_else(std::time::Instant::now);
+                    self.morph = Some((now, from));
+                    self.form.busy_until = Some(now + std::time::Duration::from_millis(crate::form::MORPH_MS));
+                }
+            }
             UiEvent::UpsRecent(s) => self.seed_live(&s),
             UiEvent::UpsTested(r) => {
                 self.working = false;
@@ -452,6 +474,14 @@ impl UpsPage {
             }
             UiEvent::UpsCommands(r) => self.commands = Some(r),
             UiEvent::UpsRan(r) => self.ran = Some(r),
+            UiEvent::UpsCalibrationReset(r) => {
+                self.busy = false;
+                let ok = r.is_ok();
+                self.result = Some(r);
+                if ok {
+                    self.load();
+                }
+            }
             UiEvent::NetworkApplied(r) if self.busy => {
                 self.busy = false;
                 if r.is_ok() {
@@ -637,6 +667,25 @@ impl UpsPage {
     }
 
     /// The device information card: (label, value).
+    /// The event list as chart markers (doc "chart event markers").
+    pub fn markers(st: Option<&UpsStatus>) -> Vec<crate::form::Marker> {
+        st.map(|s| {
+            s.events
+                .iter()
+                .map(|e| crate::form::Marker {
+                    ts: e.ts,
+                    tone: match e.level.as_str() {
+                        "error" => Tone::Err,
+                        "warning" => Tone::Caution,
+                        _ => Tone::Secondary,
+                    },
+                    text: e.text.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     fn device_rows(&self, v: Option<&UpsValues>) -> Vec<(String, String)> {
         let l = self.lang;
         let Some(v) = v else {
@@ -826,8 +875,19 @@ impl FormPage for UpsPage {
             }
             // Zooming is a drag (`page_drag`, `page_release`), not a click.
             UpsHit::Zoom => {}
+            UpsHit::ResetCalibration => {
+                if !self.busy {
+                    self.busy = true;
+                    self.result = None;
+                    self.cmds.push(UiCommand::ResetUpsCalibration);
+                }
+            }
             UpsHit::Range(i) => {
                 self.menu = None;
+                // Rearranging applies to a range change, not to zooming (Tor ui-design §5.5).
+                if self.zoom.is_none() && i != self.range {
+                    self.morph_from = Some(self.shown.borrow().clone());
+                }
                 self.zoom = None;
                 self.range = i;
                 self.cmds.push(UiCommand::LoadUps(RANGES[i]));
@@ -1083,23 +1143,25 @@ impl FormPage for UpsPage {
             Font::Caption,
             Tone::Secondary,
         ));
-        let runtime = vals
-            .as_ref()
-            .and_then(|v| v.battery_runtime)
-            .map(|r| duration(l, r.max(0.0) as u64))
+        let shown = vals.as_ref().and_then(UpsValues::runtime);
+        let runtime = shown
+            .map(|(r, _)| duration(l, r.max(0.0) as u64))
             .unwrap_or_else(|| "—".into());
+        // Learned from real discharges (shorter than the UPS's own estimate).
+        let runtime_label = if shown.is_some_and(|(_, learned)| learned) {
+            tr(l, "剩餘時間（已校正）", "Runtime (calibrated)")
+        } else {
+            tr(l, "剩餘時間", "Runtime")
+        };
         let bvolt = vals
             .as_ref()
             .and_then(|v| v.battery_voltage)
             .map(|b| format!("{b:.1} V"))
             .unwrap_or_else(|| "—".into());
         let half = (bat.w - 2 * pad) / 2;
-        for (i, (k, val)) in [
-            (tr(l, "剩餘時間", "Runtime"), runtime),
-            (tr(l, "電池電壓", "Battery"), bvolt),
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, (k, val)) in [(runtime_label, runtime), (tr(l, "電池電壓", "Battery"), bvolt)]
+            .into_iter()
+            .enumerate()
         {
             let cx = bat.x + pad + i as i32 * half;
             v.push(El::Center(
@@ -1200,6 +1262,13 @@ impl FormPage for UpsPage {
             let pick = |f: fn(&Live) -> Option<f64>| -> Vec<(i64, f64)> {
                 self.live.iter().filter_map(|p| f(p).map(|v| (p.0, v))).collect()
             };
+            let off = self.utc_offset;
+            let clock = move |ts: i64| {
+                let (_, _, _, h, mi) = civil(ts, off);
+                format!("{h:02}:{mi:02}:{:02}", (ts + off).rem_euclid(60))
+            };
+            let markers = Self::markers(st);
+            let marks = event_markers(&mut v, area, dpi, s(34), t0, t1, &markers, &clock);
             time_chart(
                 &mut v,
                 area,
@@ -1216,33 +1285,35 @@ impl FormPage for UpsPage {
                         points: pick(|p| p.2),
                         tone: Tone::Accent,
                         width: s(2) as f32,
+                        gap_zero: false,
                     },
                     Series {
                         points: pick(|p| p.1),
                         tone: Tone::Secondary,
                         width: s(2) as f32,
+                        gap_zero: true,
                     },
                 ],
             );
+            event_icons(&mut v, area, dpi, s(34), t0, t1, &markers);
             let (charge, load, input) = (pick(|p| p.2), pick(|p| p.1), pick(|p| p.3));
-            let off = self.utc_offset;
-            v.push(El::Probe(Box::new(chart_probe(
-                area,
-                s(34),
-                t0,
-                t1,
-                0.0,
-                100.0,
-                &[
-                    (tr(l, "電量", "Charge"), " %", &charge, Tone::Accent),
-                    (tr(l, "負載", "Load"), " %", &load, Tone::Secondary),
-                    (tr(l, "輸入電壓", "Input"), " V", &input, Tone::Muted),
-                ],
-                &|ts| {
-                    let (_, _, _, h, mi) = civil(ts, off);
-                    format!("{h:02}:{mi:02}:{:02}", (ts + off).rem_euclid(60))
-                },
-            ))));
+            v.push(El::Probe(Box::new(
+                chart_probe(
+                    area,
+                    s(34),
+                    t0,
+                    t1,
+                    0.0,
+                    100.0,
+                    &[
+                        (tr(l, "電量", "Charge"), " %", &charge, Tone::Accent),
+                        (tr(l, "負載", "Load"), " %", &load, Tone::Secondary),
+                        (tr(l, "輸入電壓", "Input"), " V", &input, Tone::Muted),
+                    ],
+                    &clock,
+                )
+                .with_markers(marks),
+            )));
         } else {
             v.push(El::Center(
                 area,
@@ -1386,11 +1457,10 @@ impl FormPage for UpsPage {
                 Font::Body,
                 Tone::Accent,
             ));
-            v.push(El::Glyph(
+            v.push(El::Chevron(
                 Rect::new(r.right() - pad - s(18), r.y + s(7), s(22), s(22)),
-                if self.events_all { CHEVRON_UP } else { CHEVRON_DOWN },
-                10,
-                Tone::Secondary,
+                "events".into(),
+                self.events_all,
             ));
         }
         let dev = Rect::new(
@@ -1553,11 +1623,13 @@ impl FormPage for UpsPage {
                         points: pts(&|x| x.input_voltage),
                         tone: Tone::Accent,
                         width: s(2) as f32,
+                        gap_zero: false,
                     },
                     Series {
                         points: pts(&|x| x.output_voltage),
                         tone: Tone::Secondary,
                         width: s(2) as f32,
+                        gap_zero: false,
                     },
                 ],
                 bounds(
@@ -1582,11 +1654,13 @@ impl FormPage for UpsPage {
                         points: pts(&|x| x.charge),
                         tone: Tone::Accent,
                         width: s(2) as f32,
+                        gap_zero: false,
                     },
                     Series {
                         points: pts(&|x| x.load),
                         tone: Tone::Secondary,
                         width: s(2) as f32,
+                        gap_zero: true,
                     },
                 ],
                 (0.0, 100.0),
@@ -1629,6 +1703,13 @@ impl FormPage for UpsPage {
         }
         seam(&mut v, x, card.y + s(44), cw, dpi);
         let mut cy = card.y + s(52);
+        // The lines rearranging after a range change: eased progress and the old shapes.
+        let morph = self.morph.as_ref().and_then(|(at, from)| {
+            let now = self.form.clock.unwrap_or_else(std::time::Instant::now);
+            let p = now.saturating_duration_since(*at).as_secs_f32() / (crate::form::MORPH_MS as f32 / 1000.0);
+            (p < 1.0).then(|| (nlm_fluent::anim::ease_in_out_cubic(p), from))
+        });
+        let mut shown: Vec<Vec<(f32, f32)>> = vec![Vec::new(); 4];
         for (ci, (title, legend, series, (lo, hi), unit)) in charts.into_iter().enumerate() {
             v.push(El::Text(
                 Rect::new(card.x + pad, cy, cw / 3, s(20)),
@@ -1638,7 +1719,9 @@ impl FormPage for UpsPage {
             ));
             crate::form::legend(&mut v, card.right() - pad, cy, &legend, true, dpi, ms);
             let area = Rect::new(card.x + pad, cy + s(28), cw - 2 * pad, ch);
-            if samples.len() >= 2 {
+            if let (Some((e, from)), true) = (morph, samples.len() >= 2) {
+                // Rearranging: the axes are the new ones at once; each line goes from its
+                // shape on screen to the new one. No markers or read-out until it lands.
                 let mid = (lo + hi) / 2.0;
                 let label = |x: f64| format!("{x:.0}{}", if x == hi { unit } else { "" });
                 time_chart(
@@ -1652,9 +1735,46 @@ impl FormPage for UpsPage {
                     hi,
                     &[(lo, label(lo)), (mid, label(mid)), (hi, label(hi))],
                     &bands,
+                    &[],
+                );
+                let chart = Rect::new(area.x + s(44), area.y, area.w - s(44), area.h);
+                let (w, h) = (chart.w as f32, chart.h as f32);
+                for (si, sr) in series.iter().enumerate() {
+                    let new = crate::form::line_on_screen(&sr.points, t0, t1, lo, hi);
+                    let old = from.get(ci * 2 + si).map(Vec::as_slice).unwrap_or(&[]);
+                    let line = crate::form::morph_line(old, &new, e, w, h);
+                    if line.len() >= 2 {
+                        let px = line
+                            .iter()
+                            .map(|(fx, fy)| (chart.x as f32 + fx * w, chart.y as f32 + fy * h))
+                            .collect();
+                        v.push(El::Line(px, sr.width, sr.tone));
+                    }
+                    shown[ci * 2 + si] = line;
+                }
+            } else if samples.len() >= 2 {
+                let mid = (lo + hi) / 2.0;
+                let label = |x: f64| format!("{x:.0}{}", if x == hi { unit } else { "" });
+                for (si, sr) in series.iter().enumerate() {
+                    shown[ci * 2 + si] = crate::form::line_on_screen(&sr.points, t0, t1, lo, hi);
+                }
+                let off = self.utc_offset;
+                let markers = Self::markers(self.status());
+                let marks = event_markers(&mut v, area, dpi, s(44), t0, t1, &markers, &|ts| full_time(ts, off));
+                time_chart(
+                    &mut v,
+                    area,
+                    dpi,
+                    s(44),
+                    t0,
+                    t1,
+                    lo,
+                    hi,
+                    &[(lo, label(lo)), (mid, label(mid)), (hi, label(hi))],
+                    &bands,
                     &series,
                 );
-                let off = self.utc_offset;
+                event_icons(&mut v, area, dpi, s(44), t0, t1, &markers);
                 let [(n0, u0), (n1, u1)] = names_of[ci];
                 let mut probe = chart_probe(
                     area,
@@ -1668,7 +1788,8 @@ impl FormPage for UpsPage {
                         (n1, u1, &series[1].points, series[1].tone),
                     ],
                     &|ts| full_time(ts, off),
-                );
+                )
+                .with_markers(marks);
                 probe.group = 1;
                 if zoomable {
                     let chart = Rect::new(area.x + s(44), area.y, area.w - s(44), area.h);
@@ -1693,6 +1814,7 @@ impl FormPage for UpsPage {
             }
             cy = area.bottom() + s(10);
         }
+        *self.shown.borrow_mut() = shown;
         v.push(El::Text(
             Rect::new(card.x + pad + s(44), card.bottom() - s(28), s(200), s(18)),
             full_time(t0, self.utc_offset),
@@ -1734,14 +1856,14 @@ impl FormPage for UpsPage {
             )),
             dpi,
         );
-        v.push(El::Glyph(
+        v.push(El::Chevron(
             Rect::new(x + cw - pad - s(22), header_mid(top, hy) - s(11), s(22), s(22)),
-            if self.cmds_open { CHEVRON_UP } else { CHEVRON_DOWN },
-            10,
-            Tone::Secondary,
+            "commands".into(),
+            self.cmds_open,
         ));
         y = hy;
-        if self.cmds_open {
+        fold_begin(&mut v, x, y, cw, "commands", self.cmds_open);
+        if self.form.fold_shown("commands", self.cmds_open) {
             match &self.commands {
                 None => {
                     y = seam(&mut v, x, y, cw, dpi);
@@ -1856,6 +1978,7 @@ impl FormPage for UpsPage {
                 }
             }
         }
+        fold_end(&mut v, y);
         y = end_card(&mut v, ci, y) + gap;
 
         // ---- every NUT variable (always shown)
@@ -1948,7 +2071,7 @@ impl UpsPage {
             dpi,
         );
         v.push(El::Toggle(
-            Rect::new(x + cw - pad - s(40), header_mid(top, hy) - s(10), s(40), s(20)),
+            crate::form::toggle_rect(x + cw, header_mid(top, hy), dpi),
             UpsHit::Enabled,
             saved.enabled,
             on && !self.busy,
@@ -1994,14 +2117,12 @@ impl UpsPage {
                 Tone::Primary,
             ),
         ];
-        let ry = value_rows(&mut v, x, y, cw, &rows, dpi);
+        let ry = value_rows(&mut v, x, y, cw, &rows, dpi, ms);
         let label = tr(l, "編輯", "Edit");
-        let w = bw(ms, label, dpi);
-        v.push(El::Button(
-            Rect::new(x + cw - pad - w, y + s(8), w, s(30)),
+        v.push(El::Subtle(
+            crate::form::row_end_rect(x + cw, y + s(8) + s(15), label, dpi, ms),
             UpsHit::Edit(Sect::Conn),
             label.into(),
-            false,
             on && editing.is_none(),
         ));
         y = end_card(&mut v, ci, ry + s(6));
@@ -2048,7 +2169,7 @@ impl UpsPage {
             dpi,
         );
         v.push(El::Toggle(
-            Rect::new(x + cw - pad - s(40), header_mid(top, hy) - s(10), s(40), s(20)),
+            crate::form::toggle_rect(x + cw, header_mid(top, hy), dpi),
             UpsHit::ShutdownOn,
             saved.shutdown.enabled,
             on && !self.busy,
@@ -2082,14 +2203,12 @@ impl UpsPage {
                     Tone::Primary,
                 ),
             ];
-            let ry = value_rows(&mut v, x, y, cw, &rows, dpi);
+            let ry = value_rows(&mut v, x, y, cw, &rows, dpi, ms);
             let label = tr(l, "編輯", "Edit");
-            let w = bw(ms, label, dpi);
-            v.push(El::Button(
-                Rect::new(x + cw - pad - w, y + s(8), w, s(30)),
+            v.push(El::Subtle(
+                crate::form::row_end_rect(x + cw, y + s(8) + s(15), label, dpi, ms),
                 UpsHit::Edit(Sect::Shutdown),
                 label.into(),
-                false,
                 on && editing.is_none(),
             ));
             y = ry + s(6);
@@ -2139,7 +2258,7 @@ impl UpsPage {
             dpi,
         );
         v.push(El::Toggle(
-            Rect::new(x + cw - pad - s(40), header_mid(top, hy) - s(10), s(40), s(20)),
+            crate::form::toggle_rect(x + cw, header_mid(top, hy), dpi),
             UpsHit::SelfTestOn,
             st_cfg.enabled,
             on && !self.busy,
@@ -2165,19 +2284,84 @@ impl UpsPage {
                 (tr(l, "類型", "Kind").to_string(), kind.to_string(), Tone::Primary),
                 (tr(l, "上次結果", "Last result").to_string(), last, Tone::Primary),
             ];
-            let ry = value_rows(&mut v, x, y, cw, &rows, dpi);
+            let ry = value_rows(&mut v, x, y, cw, &rows, dpi, ms);
             let label = tr(l, "編輯", "Edit");
-            let w = bw(ms, label, dpi);
-            v.push(El::Button(
-                Rect::new(x + cw - pad - w, y + s(8), w, s(30)),
+            v.push(El::Subtle(
+                crate::form::row_end_rect(x + cw, y + s(8) + s(15), label, dpi, ms),
                 UpsHit::Edit(Sect::SelfTest),
                 label.into(),
-                false,
                 on && editing.is_none(),
             ));
             y = ry + s(6);
         }
-        y = end_card(&mut v, ci, y);
+        y = end_card(&mut v, ci, y) + s(m::CARD_GAP);
+
+        // Runtime learned from real discharges (shorter than the UPS's own estimate after the
+        // 2026-12-14 outage); cleared after a battery replacement.
+        let ci = begin_card(&mut v, x, y, cw);
+        let cal = self.status().and_then(|s| s.calibration).filter(|c| c.discharges > 0);
+        let hy = card_header(
+            &mut v,
+            x,
+            y,
+            cw,
+            tr(l, "剩餘時間校正", "Runtime calibration"),
+            Some((
+                tr(
+                    l,
+                    "依實際停電放電重新估計；換電池後請清除",
+                    "Re-estimated from real outages; clear it after replacing the battery",
+                )
+                .into(),
+                Tone::Secondary,
+            )),
+            dpi,
+        );
+        y = seam(&mut v, x, hy, cw, dpi);
+        let rows = match cal {
+            Some(c) => vec![
+                (
+                    tr(l, "學習次數", "Discharges learned").to_string(),
+                    c.discharges.to_string(),
+                    Tone::Primary,
+                ),
+                (
+                    tr(l, "滿電、負載 20% 時", "Full, at 20 % load").to_string(),
+                    c.estimate(100.0, 20.0)
+                        .map(|sec| match l {
+                            Lang::En => format!("{:.0} min", sec / 60.0),
+                            _ => format!("{:.0} 分", sec / 60.0),
+                        })
+                        .unwrap_or_else(|| "—".into()),
+                    Tone::Primary,
+                ),
+                (
+                    tr(l, "上次學習", "Last learned").to_string(),
+                    full_time(c.last_at, self.utc_offset),
+                    Tone::Primary,
+                ),
+            ],
+            None => vec![(
+                tr(l, "狀態", "State").to_string(),
+                tr(
+                    l,
+                    "尚未學習（使用 UPS 回報的剩餘時間）",
+                    "Nothing learned (the UPS's own estimate is used)",
+                )
+                .to_string(),
+                Tone::Secondary,
+            )],
+        };
+        let ry = value_rows(&mut v, x, y, cw, &rows, dpi, ms);
+        let label = tr(l, "清除校正", "Clear");
+        let w = nlm_fluent::widgets::admin_button_width(label, dpi, ms);
+        v.push(El::Admin(
+            Rect::new(x + cw - pad - w, y + s(8), w, s(30)),
+            UpsHit::ResetCalibration,
+            label.into(),
+            cal.is_some() && !self.busy && editing.is_none(),
+        ));
+        y = end_card(&mut v, ci, ry + s(6));
         // Result of a switch saved from a header.
         if editing.is_none() {
             let note = if self.busy {
@@ -2213,8 +2397,7 @@ impl UpsPage {
         let (dlg, y) = begin_dialog(&mut v, panel, s(720), title, dpi);
         let (x, cw) = (dlg.x, dlg.w);
         let y = y - s(14);
-        let bottom;
-        match sect {
+        let bottom = match sect {
             Sect::Conn => {
                 let mut ry = y + s(14);
                 let host = field_row(
@@ -2452,7 +2635,7 @@ impl UpsPage {
                     None => {}
                 }
                 ry = self.save_row(&mut v, x, ry + s(6), cw, dpi, ms);
-                bottom = ry;
+                ry
             }
             Sect::SelfTest => {
                 let mut ry = y + s(14);
@@ -2480,19 +2663,20 @@ impl UpsPage {
                     dpi,
                 );
                 ry += s(44);
+                // One choice of two: a pill segmented control (Tor ui-design §6.2).
                 let kx = row_label(&mut v, x, ry, cw, tr(l, "類型", "Kind"), dpi);
-                for (i, (deep, label)) in [(false, tr(l, "快速", "Quick")), (true, tr(l, "完整", "Full"))]
-                    .into_iter()
-                    .enumerate()
-                {
-                    v.push(El::Button(
-                        Rect::new(kx + i as i32 * s(84), ry, s(78), s(32)),
-                        UpsHit::TestKind(deep),
-                        label.into(),
-                        self.test_deep == deep,
-                        on,
-                    ));
-                }
+                crate::form::segments(
+                    &mut v,
+                    kx,
+                    ry + s(2),
+                    &[
+                        (UpsHit::TestKind(false), tr(l, "快速", "Quick"), !self.test_deep),
+                        (UpsHit::TestKind(true), tr(l, "完整", "Full"), self.test_deep),
+                    ],
+                    on,
+                    dpi,
+                    ms,
+                );
                 ry += s(44);
                 let note = if self.test_deep {
                     tr(
@@ -2516,26 +2700,30 @@ impl UpsPage {
                 ));
                 ry += lines * s(18) + s(14);
                 ry = self.save_row(&mut v, x, ry, cw, dpi, ms);
-                bottom = ry;
+                ry
             }
             Sect::Shutdown => {
                 let mut ry = y + s(14);
                 let ax = row_label(&mut v, x, ry, cw, tr(l, "動作", "Action"), dpi);
                 let caps = st.map(|s| s.power).unwrap_or_default();
-                for (i, a) in ACTIONS.iter().enumerate() {
-                    let possible = match a {
-                        StopAction::Shutdown => true,
-                        StopAction::Hibernate => caps.hibernate,
-                        StopAction::Sleep => caps.sleep,
-                    };
-                    v.push(El::Button(
-                        Rect::new(ax + i as i32 * s(84), ry, s(78), s(32)),
-                        UpsHit::Action(*a),
-                        Self::action_label(l, *a).into(),
-                        self.action == *a,
-                        on && possible,
-                    ));
-                }
+                // One choice of three; an impossible one is greyed (Tor ui-design §6.2).
+                let items: Vec<_> = ACTIONS
+                    .iter()
+                    .map(|a| {
+                        let possible = match a {
+                            StopAction::Shutdown => true,
+                            StopAction::Hibernate => caps.hibernate,
+                            StopAction::Sleep => caps.sleep,
+                        };
+                        (
+                            UpsHit::Action(*a),
+                            Self::action_label(l, *a),
+                            self.action == *a,
+                            possible,
+                        )
+                    })
+                    .collect();
+                crate::form::segments_each(&mut v, ax, ry + s(2), &items, on, dpi, ms);
                 ry += s(44);
                 field_row(
                     &mut v,
@@ -2586,9 +2774,9 @@ impl UpsPage {
         ));
                 ry += s(40);
                 ry = self.save_row(&mut v, x, ry, cw, dpi, ms);
-                bottom = ry;
+                ry
             }
-        }
+        };
         let _ = (pad, on, st);
         end_dialog(&mut v, panel, bottom, dpi);
         Some(v)
@@ -2602,13 +2790,17 @@ impl UpsPage {
         let on = self.connected && self.view.is_some();
         let save = tr(l, "儲存", "Save");
         let cancel = tr(l, "取消", "Cancel");
-        // Save and Cancel centred under the content (doc §10).
-        let cw_ = bw(ms, cancel, dpi).max(s(100));
-        let sw = nlm_fluent::widgets::admin_button_width(save, dpi, ms).max(s(100));
-        let save_r = Rect::new(x + (cw - sw - s(8) - cw_) / 2, y, sw, s(32));
-        let cancel_r = Rect::new(save_r.right() + s(8), y, cw_, s(32));
-        v.push(El::Admin(save_r, UpsHit::Save, save.into(), on && !self.busy));
-        v.push(El::Button(cancel_r, UpsHit::Cancel, cancel.into(), false, !self.busy));
+        // Save (primary, shield) and Cancel, centred under the content (Tor ui-design §6.5).
+        let (save_r, _) = crate::form::dialog_buttons(
+            v,
+            x,
+            y,
+            cw,
+            (UpsHit::Save, save, true, on && !self.busy),
+            (UpsHit::Cancel, cancel, !self.busy),
+            dpi,
+            ms,
+        );
         let (note, tone) = if self.busy {
             (tr(l, "儲存中…", "Saving…").to_string(), Tone::Caution)
         } else {
@@ -2642,6 +2834,121 @@ mod tests {
     use nlm_core::ups::{Countdown, UpsValues};
     use nlm_fluent::frame::{ApproxMeasure, Frame};
     use nlm_fluent::theme::Theme;
+
+    /// A 30-day history (600 samples, as the service sends) with events: laying out and
+    /// drawing the whole page stays quick (2026-12-17: 30 days was nearly unusable).
+    #[test]
+    fn thirty_days_draw_quickly() {
+        use crate::form::FormPage;
+        use nlm_fluent::frame::{draw_shape, ApproxMeasure, Frame, Op};
+        use nlm_fluent::theme::{Accent, Theme};
+        let mut p = page();
+        p.range = RANGES.iter().position(|h| *h == 720).unwrap();
+        let day = 86_400;
+        let t1 = 1_797_000_000;
+        let samples = (0..600)
+            .map(|i| UpsSample {
+                ts: t1 - 30 * day + i * (30 * day / 600),
+                status: if i % 97 == 0 { "OB".into() } else { "OL".into() },
+                charge: Some(100.0 - (i % 13) as f64),
+                load: Some(20.0 + (i % 29) as f64),
+                input_voltage: Some(110.0 + (i % 7) as f64),
+                output_voltage: Some(110.0),
+            })
+            .collect();
+        p.apply(UiEvent::UpsHistory(samples, UpsStats::default()));
+        let m = ApproxMeasure { dpi: 144 };
+        let panel = Rect::new(300, 0, 1500, 4000);
+        let t = Theme::new(true, Accent::default());
+        let (w, h) = (1800, 4000);
+        let mut buf = vec![0u32; (w * h) as usize];
+        let started = std::time::Instant::now();
+        for _ in 0..3 {
+            let mut f = Frame::default();
+            p.page_paint(&mut f, panel, 144, &t, &m, None, None);
+            let mut c = nlm_fluent::canvas::Canvas::new(w, h, &mut buf);
+            for op in &f.ops {
+                if !matches!(op, Op::Text(_)) {
+                    draw_shape(&mut c, op);
+                }
+            }
+        }
+        let per_frame = started.elapsed() / 3;
+        assert!(
+            per_frame < std::time::Duration::from_millis(250),
+            "{per_frame:?} a frame (debug build)"
+        );
+    }
+
+    /// Tor ui-design §5.5: a new range rearranges the drawn lines over 0.45 s, the read-out
+    /// waits until they land; zooming does not rearrange.
+    #[test]
+    fn range_change_rearranges_the_lines() {
+        use nlm_fluent::frame::ApproxMeasure;
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(0, 0, 1000, 4000);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let hist = |hours: i64, base: f64| {
+            (0..=60)
+                .map(|i| UpsSample {
+                    ts: now - hours * 3600 + i * hours * 60,
+                    status: "OL".into(),
+                    charge: Some(base + (i % 5) as f64),
+                    load: Some(20.0),
+                    input_voltage: Some(110.0),
+                    output_voltage: Some(110.0),
+                })
+                .collect::<Vec<_>>()
+        };
+        let probes = |p: &UpsPage| {
+            p.build(panel, 96, &m)
+                .0
+                .iter()
+                .filter(|e| matches!(e, El::Probe(_)))
+                .count()
+        };
+        let lines = |p: &UpsPage| {
+            p.build(panel, 96, &m)
+                .0
+                .into_iter()
+                .filter_map(|e| match e {
+                    El::Line(l, ..) => Some(l),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut p = page();
+        let t = std::time::Instant::now();
+        p.form.clock = Some(t);
+        p.apply(UiEvent::UpsHistory(hist(24, 50.0), UpsStats::default()));
+        let before = lines(&p);
+        assert_eq!(probes(&p), 2);
+        p.click(UpsHit::Range(3));
+        p.apply(UiEvent::UpsHistory(hist(168, 80.0), UpsStats::default()));
+        // At the start the lines are where they were; the read-out waits.
+        let start = lines(&p);
+        assert_eq!(probes(&p), 0);
+        assert!(p.form.animating(t));
+        let first = |ls: &Vec<Vec<(f32, f32)>>| ls.iter().map(|l| l[0]).collect::<Vec<_>>();
+        for (a, b) in first(&before).iter().zip(first(&start)) {
+            assert!((a.0 - b.0).abs() < 1.5 && (a.1 - b.1).abs() < 1.5, "{a:?} {b:?}");
+        }
+        // Midway it differs from both; after 0.45 s the chart is the plain new one.
+        p.form.clock = Some(t + std::time::Duration::from_millis(225));
+        assert_ne!(first(&lines(&p)), first(&start));
+        p.form.clock = Some(t + std::time::Duration::from_millis(crate::form::MORPH_MS + 1));
+        assert_eq!(probes(&p), 2);
+        assert!(!p
+            .form
+            .animating(t + std::time::Duration::from_millis(crate::form::MORPH_MS + 1)));
+        // A zoom (and its reset) loads history without rearranging.
+        p.zoom = Some((now - 7200, now - 3600));
+        p.click(UpsHit::Range(4));
+        assert!(p.morph_from.is_none());
+    }
 
     fn page() -> UpsPage {
         let mut p = UpsPage::new(Lang::Zh);
@@ -2761,7 +3068,7 @@ mod tests {
         let (els, _) = p.build_settings(panel, 96, &m);
         assert!(els
             .iter()
-            .any(|e| matches!(e, El::Button(_, UpsHit::Edit(Sect::SelfTest), _, _, true))));
+            .any(|e| matches!(e, El::Subtle(_, UpsHit::Edit(Sect::SelfTest), _, true))));
         p.click(UpsHit::Edit(Sect::SelfTest));
         assert!(p.edit_dialog(panel, 96, &m).is_some());
         p.form.refresh(UpsField::TestDays, "7");
@@ -2780,6 +3087,63 @@ mod tests {
         }
         p.form.refresh(UpsField::TestAt, "25:00");
         assert!(p.current().is_err());
+    }
+
+    /// The learned runtime is shown on the UPS settings page, with an administrator's
+    /// "clear" (a new battery) that runs elevated.
+    #[test]
+    fn calibration_card_and_reset() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(220, 0, 920, 900);
+        let mut p = page();
+        let view = |cal: Option<nlm_core::ups::RuntimeCalibration>| {
+            UiEvent::Ups(Box::new(UpsView {
+                config: UpsConfig {
+                    enabled: true,
+                    host: "192.168.137.92".into(),
+                    ups_name: "qnapups".into(),
+                    ..Default::default()
+                },
+                status: UpsStatus {
+                    calibration: cal,
+                    ..Default::default()
+                },
+                host: "192.168.137.1".parse().unwrap(),
+                reservations: Vec::new(),
+            }))
+        };
+        p.apply(view(None));
+        let (els, _) = p.build_settings(panel, 96, &m);
+        let texts: Vec<&String> = els
+            .iter()
+            .filter_map(|e| match e {
+                El::Text(_, t, ..) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("剩餘時間校正")));
+        assert!(
+            els.iter()
+                .any(|e| matches!(e, El::Admin(_, UpsHit::ResetCalibration, _, false))),
+            "nothing learned: nothing to clear"
+        );
+        let mut learned = nlm_core::ups::RuntimeCalibration::default();
+        learned.learn(1_797_212_065, 600.0);
+        p.apply(view(Some(learned)));
+        let (els, _) = p.build_settings(panel, 96, &m);
+        assert!(els
+            .iter()
+            .any(|e| matches!(e, El::Admin(_, UpsHit::ResetCalibration, _, true))));
+        // 600 × 100 % / 20 % load = 3000 s = 50 min.
+        assert!(els
+            .iter()
+            .any(|e| matches!(e, El::Text(_, t, ..) if t.contains("50 分"))));
+        p.click(UpsHit::ResetCalibration);
+        assert_eq!(p.cmds.last(), Some(&UiCommand::ResetUpsCalibration));
+        assert!(p.busy);
+        p.apply(UiEvent::UpsCalibrationReset(Err("已取消".into())));
+        assert!(!p.busy);
+        assert_eq!(p.result, Some(Err("已取消".into())));
     }
 
     #[test]
@@ -2829,7 +3193,9 @@ mod tests {
         assert_eq!(p.form.text(UpsField::Name), "qnapups");
         let m2 = ApproxMeasure { dpi: 96 };
         let els = p.modal(panel, 96, &m2).expect("the card opens as a dialog");
-        assert!(els.iter().any(|e| matches!(e, El::Admin(_, UpsHit::Save, _, true))));
+        assert!(els
+            .iter()
+            .any(|e| matches!(e, El::Confirm(_, UpsHit::Save, _, true, true))));
         p.click(UpsHit::Save);
         match p.cmds.last().cloned() {
             Some(UiCommand::ApplyConfig(c)) => match *c {

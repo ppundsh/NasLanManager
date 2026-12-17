@@ -7,6 +7,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// A whole delivery (connect to QUIT). A server that answers just often enough to beat
+/// [`TIMEOUT`] must not hold the forwarding worker (one at a time) for long.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
+/// Lines of one reply (EHLO answers have a dozen or so).
+const MAX_REPLY_LINES: usize = 128;
 
 pub struct Target<'a> {
     pub host: &'a str,
@@ -139,6 +144,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 .and_then(|c| c.parse().ok())
                 .ok_or_else(|| SendError::temporary(format!("mail server: unexpected reply {line:?}")))?;
             let more = line.as_bytes().get(3) == Some(&b'-');
+            if lines.len() >= MAX_REPLY_LINES {
+                return Err(SendError::temporary("mail server: reply has too many lines"));
+            }
             lines.push(line.get(4..).unwrap_or("").to_string());
             if !more {
                 return Ok((code, lines));
@@ -250,6 +258,24 @@ fn bad_address(s: &str) -> bool {
 }
 
 pub async fn send(t: &Target<'_>, subject: &str, body: &str, now: i64, id: &str) -> Result<(), SendError> {
+    send_within(t, subject, body, now, id, SESSION_TIMEOUT).await
+}
+
+async fn send_within(
+    t: &Target<'_>,
+    subject: &str,
+    body: &str,
+    now: i64,
+    id: &str,
+    limit: Duration,
+) -> Result<(), SendError> {
+    match tokio::time::timeout(limit, session(t, subject, body, now, id)).await {
+        Ok(r) => r,
+        Err(_) => Err(SendError::temporary("mail server: delivery took too long")),
+    }
+}
+
+async fn session(t: &Target<'_>, subject: &str, body: &str, now: i64, id: &str) -> Result<(), SendError> {
     if bad_address(t.from) || t.to.iter().any(|r| bad_address(r)) {
         return Err(SendError::permanent("invalid e-mail address"));
     }
@@ -301,6 +327,58 @@ pub async fn send(t: &Target<'_>, subject: &str, body: &str, now: i64, id: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that never ends a multi-line reply must not grow memory without bound.
+    #[tokio::test]
+    async fn endless_multiline_reply_is_refused() {
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            let mut many = Vec::new();
+            for _ in 0..5_000 {
+                many.extend_from_slice(b"250-x\r\n");
+            }
+            many.extend_from_slice(b"250 end\r\n");
+            let _ = server.write_all(&many).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let mut c = Conn {
+            s: client,
+            buf: Vec::new(),
+        };
+        assert!(c.reply().await.is_err());
+    }
+
+    /// A server that trickles bytes (each read within the per-read timeout) still cannot
+    /// hold the single forwarding worker longer than the session limit.
+    #[tokio::test]
+    async fn trickling_server_hits_the_session_limit() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            loop {
+                if s.write_all(b"2").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let to = vec!["me@example.com".to_string()];
+        let t = Target {
+            host: "127.0.0.1",
+            port,
+            security: SmtpSecurity::None,
+            username: "",
+            password: "",
+            verify_tls: true,
+            from: "nas@example.com",
+            to: &to,
+        };
+        let started = std::time::Instant::now();
+        let r = send_within(&t, "s", "b", 0, "id", Duration::from_millis(400)).await;
+        assert!(r.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn encodings() {

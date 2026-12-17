@@ -60,10 +60,6 @@ impl Accent {
         self.dark1
     }
 
-    pub fn checkbox_hover(&self) -> Rgb {
-        mix_black(self.base, 0.16)
-    }
-
     /// Accent-colored text on the normal background.
     pub fn text(&self, dark: bool) -> Rgb {
         if dark {
@@ -137,27 +133,27 @@ impl Theme {
             Self {
                 dark,
                 accent,
-                win_bg: 0x19191C,
-                sidebar_bg: 0x1E1B1B,
-                card_bg: 0x202024,
-                card_border: 0x2D2D33,
-                sub_card_bg: 0x17171B,
-                sub_card_border: 0x28282F,
-                input_bg: 0x1B1B1E,
-                input_border: 0x404045,
-                btn_bg: 0x222020,
-                btn_border: 0x443D3D,
-                btn_hover_bg: 0x2E2B2B,
+                win_bg: 0x181818,
+                sidebar_bg: 0x181818,
+                card_bg: 0x262626,
+                card_border: 0x393939,
+                sub_card_bg: 0x373737,
+                sub_card_border: 0x393939,
+                input_bg: 0x373737,
+                input_border: 0x38383C,
+                btn_bg: 0x373737,
+                btn_border: 0x393939,
+                btn_hover_bg: 0x3E3E3E,
                 btn_hover_border: 0x666666,
                 text_bright: 0xFFFFFF,
-                text_primary: 0xF0F0F0,
-                text_secondary: 0xD0D0D0,
-                text_muted: 0xA0A0A0,
-                text_disabled: 0x888888,
-                status_ok: 0x5FCB6C,
-                status_warn: 0xFFB833,
-                status_err: 0xEE5555,
-                divider: 0x28282F,
+                text_primary: 0xF3F3F3,
+                text_secondary: 0xAFAFAF,
+                text_muted: 0xAFAFAF,
+                text_disabled: 0x616161,
+                status_ok: 0x6CCB5F,
+                status_warn: 0xFCE100,
+                status_err: 0xFF99A4,
+                divider: 0x141414,
                 caution_bg: 0x3D2C18,
                 caution_border: 0x9E6430,
                 caution_text: 0xFFE09C,
@@ -170,27 +166,27 @@ impl Theme {
             Self {
                 dark,
                 accent,
-                win_bg: 0xF3F3F3,
-                sidebar_bg: 0xECECEC,
-                card_bg: 0xFFFFFF,
-                card_border: 0xE5E5E5,
-                sub_card_bg: 0xF9F9F9,
-                sub_card_border: 0xE5E5E5,
+                win_bg: 0xEEEEEE,
+                sidebar_bg: 0xEEEEEE,
+                card_bg: 0xFCFCFC,
+                card_border: 0xE6E6E6,
+                sub_card_bg: 0xFFFFFF,
+                sub_card_border: 0xE6E6E6,
                 input_bg: 0xFFFFFF,
-                input_border: 0xCCCCCC,
-                btn_bg: 0xFBFBFB,
-                btn_border: 0xDCDCDC,
-                btn_hover_bg: 0xF2F2F2,
+                input_border: 0xE6E6E6,
+                btn_bg: 0xFFFFFF,
+                btn_border: 0xE6E6E6,
+                btn_hover_bg: 0xF6F6F6,
                 btn_hover_border: 0xBDBDBD,
                 text_bright: 0x000000,
                 text_primary: 0x1A1A1A,
-                text_secondary: 0x3A3A3A,
-                text_muted: 0x5C5C5C,
-                text_disabled: 0x9E9E9E,
+                text_secondary: 0x606060,
+                text_muted: 0x606060,
+                text_disabled: 0xB9B9B9,
                 status_ok: 0x0F7B0F,
                 status_warn: 0x9D5D00,
                 status_err: 0xC42B1C,
-                divider: 0xE5E5E5,
+                divider: 0xE4E4E4,
                 caution_bg: 0xFFF4CE,
                 caution_border: 0xE6B800,
                 caution_text: 0x664400,
@@ -205,9 +201,32 @@ impl Theme {
     /// Rail item overlay alpha (doc §7): (hover-or-selected, selected-and-hover).
     pub fn rail_alphas(&self) -> (f32, f32) {
         if self.dark {
-            (16.0 / 255.0, 10.0 / 255.0)
+            (15.0 / 255.0, 10.0 / 255.0)
         } else {
-            (11.0 / 255.0, 7.0 / 255.0)
+            (9.0 / 255.0, 6.0 / 255.0)
+        }
+    }
+
+    /// Primary-button hover fill (§5.3): accent base shifted by 20 (light, darker) or 24
+    /// (dark, lighter) per channel, saturating.
+    pub fn accent_hover(&self) -> Rgb {
+        let b = self.accent.base;
+        let sh = |c: u32| -> u32 {
+            if self.dark {
+                (c + 24).min(255)
+            } else {
+                c.saturating_sub(20)
+            }
+        };
+        (sh((b >> 16) & 0xFF) << 16) | (sh((b >> 8) & 0xFF) << 8) | sh(b & 0xFF)
+    }
+
+    /// Global press mask (§5.3): colour and alpha laid over a pressed control.
+    pub fn pressed_overlay(&self) -> (Rgb, f32) {
+        if self.dark {
+            (0x000000, 46.0 / 255.0)
+        } else {
+            (0xFFFFFF, 80.0 / 255.0)
         }
     }
 }
@@ -223,5 +242,50 @@ mod tests {
         assert_eq!(Accent::from_palette(&pal).unwrap().base, 0x0078D4);
         assert_eq!(Accent::from_dwm(0xFFD47800).base, 0x0078D4);
         assert_eq!(Accent::default().on_accent(), 0xFFFFFF);
+    }
+
+    #[test]
+    fn tokens_match_spec() {
+        let l = Theme::new(false, Accent::default());
+        let d = Theme::new(true, Accent::default());
+        assert_eq!((l.win_bg, d.win_bg), (0xEEEEEE, 0x181818));
+        assert_eq!((l.sidebar_bg, d.sidebar_bg), (0xEEEEEE, 0x181818));
+        assert_eq!((l.card_bg, d.card_bg), (0xFCFCFC, 0x262626));
+        for (t, v) in [(l, 0xFFFFFF), (d, 0x373737)] {
+            assert_eq!((t.btn_bg, t.input_bg, t.sub_card_bg), (v, v, v));
+        }
+        assert_eq!((l.btn_hover_bg, d.btn_hover_bg), (0xF6F6F6, 0x3E3E3E));
+        for (t, v) in [(l, 0xE6E6E6), (d, 0x393939)] {
+            assert_eq!((t.card_border, t.btn_border, t.sub_card_border), (v, v, v));
+        }
+        assert_eq!((l.input_border, d.input_border), (0xE6E6E6, 0x38383C));
+        assert_eq!((l.text_primary, d.text_primary), (0x1A1A1A, 0xF3F3F3));
+        assert_eq!((l.text_secondary, d.text_secondary), (0x606060, 0xAFAFAF));
+        assert_eq!((l.text_muted, d.text_muted), (0x606060, 0xAFAFAF));
+        assert_eq!((l.text_disabled, d.text_disabled), (0xB9B9B9, 0x616161));
+        assert_eq!((l.status_ok, d.status_ok), (0x0F7B0F, 0x6CCB5F));
+        assert_eq!((l.status_warn, d.status_warn), (0x9D5D00, 0xFCE100));
+        assert_eq!((l.status_err, d.status_err), (0xC42B1C, 0xFF99A4));
+        assert_eq!((l.divider, d.divider), (0xE4E4E4, 0x141414));
+    }
+
+    #[test]
+    fn accent_hover_and_press_mask() {
+        let a = Accent::default(); // 0x0078D4
+        assert_eq!(Theme::new(false, a).accent_hover(), 0x0064C0);
+        assert_eq!(Theme::new(true, a).accent_hover(), 0x1890EC);
+        let sat = Accent { base: 0x0A0AFF, ..a };
+        let lo = Accent { base: 0x0A1014, ..a };
+        assert_eq!(Theme::new(false, lo).accent_hover(), 0x000000);
+        assert_eq!(Theme::new(true, sat).accent_hover(), 0x2222FF);
+        assert_eq!(Theme::new(true, a).pressed_overlay(), (0x000000, 46.0 / 255.0));
+        assert_eq!(Theme::new(false, a).pressed_overlay(), (0xFFFFFF, 80.0 / 255.0));
+    }
+
+    #[test]
+    fn rail_alphas_match_spec() {
+        let a = Accent::default();
+        assert_eq!(Theme::new(true, a).rail_alphas(), (15.0 / 255.0, 10.0 / 255.0));
+        assert_eq!(Theme::new(false, a).rail_alphas(), (9.0 / 255.0, 6.0 / 255.0));
     }
 }

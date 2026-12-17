@@ -39,7 +39,7 @@ pub use ops::{
     pin_neighbor, remove_ipv4, restart_adapter, set_dhcp_ipv4, set_static_ipv4, unpin_neighbor,
 };
 #[cfg(windows)]
-pub use win::{adapters, dhcp_socket, ics_set, ics_shares, neighbor_mac, neighbors_on, resolve_neighbor};
+pub use win::{adapters, dhcp_socket, ics_set, ics_shares, neighbor_mac, neighbors_on, resolve_neighbor, udp_owners};
 
 // Other platforms: same API, every call fails (keeps callers free of cfg, so their code is
 // checked everywhere).
@@ -170,4 +170,9 @@ pub fn probe() -> NetworkReport {
         netnat: na(),
         neighbors: na(),
     }
+}
+
+#[cfg(not(windows))]
+pub fn udp_owners(_port: u16) -> Result<Vec<nlm_core::net::PortOwner>, String> {
+    Err("Windows only".into())
 }

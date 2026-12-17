@@ -11,8 +11,8 @@ use crate::form::{
 };
 use crate::text::{tr, Lang};
 use nlm_core::config::{
-    NetworkMode, RetentionPolicy, SenderAccess, SmtpConfig, SmtpSecurity, SnmpConfig, SyslogConfig, TlsSettings,
-    WebhookConfig,
+    NetworkMode, NtpConfig, RetentionPolicy, SenderAccess, SmtpConfig, SmtpSecurity, SnmpConfig, SyslogConfig,
+    TlsSettings, WebhookConfig,
 };
 use nlm_core::notification::{RetentionReport, Severity};
 use nlm_core::smtp::SmtpState;
@@ -38,6 +38,8 @@ pub enum Area {
     Syslog,
     Snmp,
     Webhook,
+    /// The time server (NTP).
+    Ntp,
     Retention,
 }
 
@@ -55,6 +57,7 @@ pub enum RField {
     V3PrivPw,
     WebhookPort,
     Token,
+    NtpPort,
     Retention(usize),
 }
 
@@ -66,6 +69,7 @@ pub enum Dlg {
     Syslog,
     Snmp,
     Webhook,
+    Ntp,
     Retention(usize),
 }
 
@@ -257,6 +261,7 @@ struct Draft {
     syslog: SyslogConfig,
     snmp: SnmpConfig,
     webhook: WebhookConfig,
+    ntp: NtpConfig,
     senders: SenderAccess,
     tls: TlsSettings,
 }
@@ -321,6 +326,7 @@ impl ReceiversPage {
             syslog: v.syslog,
             snmp: v.snmp.clone(),
             webhook: v.webhook,
+            ntp: v.ntp,
             senders: v.senders.clone(),
             tls: v.tls,
         })
@@ -351,12 +357,14 @@ impl ReceiversPage {
         f.set(V3PrivPw, "", 128, ti::any_char, true);
         f.set(WebhookPort, &d.webhook.port.to_string(), 5, digits, false);
         f.set(Token, "", 128, ti::any_char, true);
+        f.set(NtpPort, &d.ntp.port.to_string(), 5, digits, false);
         for (field, def) in [
             (SmtpPort, d.smtp.security.usual_port().to_string()),
             (SyslogPort, "514".to_string()),
             (SnmpPort, "162".to_string()),
             (Community, "public".to_string()),
             (WebhookPort, "8088".to_string()),
+            (NtpPort, "123".to_string()),
         ] {
             f.set_default(field, &def);
         }
@@ -468,6 +476,10 @@ impl ReceiversPage {
                     return Err(tr(l, "請輸入或產生權杖", "Enter or generate a token").into());
                 }
             }
+            Dlg::Ntp => {
+                d.ntp = self.draft.ntp;
+                d.ntp.port = parse_port(&t(NtpPort), l)?;
+            }
             Dlg::Retention(_) => {}
         }
         Self::check(&d, l)?;
@@ -512,7 +524,23 @@ impl ReceiversPage {
             )
             .into());
         }
-        let on = d.smtp.enabled || d.syslog.enabled || d.snmp.enabled || d.webhook.enabled;
+        // UDP ports: the time server, syslog (without TLS) and SNMP.
+        if d.ntp.enabled
+            && [
+                (d.syslog.enabled && !d.syslog.tls, d.syslog.port),
+                (d.snmp.enabled, d.snmp.port),
+            ]
+            .iter()
+            .any(|(on, p)| *on && *p == d.ntp.port)
+        {
+            return Err(tr(
+                l,
+                "時間服務不能與 Syslog 或 SNMP 用同一個 UDP 埠",
+                "The time server cannot share a UDP port with syslog or SNMP",
+            )
+            .into());
+        }
+        let on = d.smtp.enabled || d.syslog.enabled || d.snmp.enabled || d.webhook.enabled || d.ntp.enabled;
         if on && !d.senders.fixed_devices && d.senders.extra.is_empty() && !d.senders.allow_local {
             return Err(tr(l, "沒有任何允許的傳送者", "No sender is allowed").into());
         }
@@ -531,6 +559,7 @@ impl ReceiversPage {
                 syslog: d.syslog,
                 snmp: d.snmp,
                 webhook: d.webhook,
+                ntp: d.ntp,
                 senders: d.senders,
                 tls: d.tls,
                 secrets,
@@ -570,6 +599,11 @@ impl ReceiversPage {
             UiEvent::WebhookStatus(st) => {
                 if let Some(v) = &mut self.recv {
                     v.webhook_status = st;
+                }
+            }
+            UiEvent::NtpStatus(st) => {
+                if let Some(v) = &mut self.recv {
+                    v.ntp_status = st;
                 }
             }
             UiEvent::NetworkApplied(r) if self.busy => {
@@ -633,6 +667,14 @@ impl ReceiversPage {
                     v.webhook_status.refused,
                 )),
             ),
+            Area::Ntp => (
+                &v.ntp_status.state,
+                Some((
+                    v.ntp_status.listen.clone(),
+                    v.ntp_status.received,
+                    v.ntp_status.filtered + v.ntp_status.rate_limited,
+                )),
+            ),
             _ => return (String::new(), Tone::Muted),
         };
         match st {
@@ -679,6 +721,9 @@ impl ReceiversPage {
                     }
                 }
                 let text = match (a, l) {
+                    (Area::Ntp, Lang::Zh) => format!("回應中：{listen}，已回應 {received} 次"),
+                    (Area::Ntp, Lang::En) => format!("Answering on {listen}, {received} answered"),
+                    (Area::Ntp, Lang::Ja) => format!("応答中：{listen}、{received} 回応答"),
                     (Area::Smtp, Lang::Zh) => format!("接收中：{listen}，已收 {received} 封"),
                     (Area::Webhook, Lang::Zh) => format!("接收中：{listen}，已收 {received} 則，拒絕 {skipped} 次"),
                     (_, Lang::Zh) => format!("接收中：{listen}，已收 {received} 則，略過 {skipped} 則"),
@@ -704,6 +749,7 @@ impl ReceiversPage {
                 let refused = match a {
                     Area::Syslog => Some((v.syslog_status.refused, v.syslog_status.last_refused.as_deref())),
                     Area::Snmp => Some((v.snmp_status.refused, v.snmp_status.last_refused.as_deref())),
+                    Area::Ntp => Some((v.ntp_status.refused, v.ntp_status.last_refused.as_deref())),
                     _ => None,
                 };
                 if let Some((n, last)) = refused.filter(|r| r.0 > 0) {
@@ -725,7 +771,7 @@ impl ReceiversPage {
         if self.recv.is_none() {
             return Vec::new();
         }
-        [Area::Smtp, Area::Syslog, Area::Snmp, Area::Webhook]
+        [Area::Smtp, Area::Syslog, Area::Snmp, Area::Webhook, Area::Ntp]
             .into_iter()
             .map(|a| (a, self.status(a)))
             .collect()
@@ -754,12 +800,11 @@ impl ReceiversPage {
         ms: &dyn Measure,
     ) -> i32 {
         let s = |n| scale(n, dpi);
-        let pad = s(m::CARD_PAD);
         let ci = begin_card(v, x, y, cw);
         let hy = card_header(v, x, y, cw, title, status, dpi);
         if let Some((hit, state)) = switch {
             v.push(El::Toggle(
-                Rect::new(x + cw - pad - s(40), header_mid(y, hy) - s(10), s(40), s(20)),
+                crate::form::toggle_rect(x + cw, header_mid(y, hy), dpi),
                 hit,
                 state,
                 self.on() && !self.busy,
@@ -768,15 +813,13 @@ impl ReceiversPage {
         let mut by = hy;
         if !rows.is_empty() {
             by = seam(v, x, hy, cw, dpi);
-            let ry = value_rows(v, x, by, cw, rows, dpi);
+            let ry = value_rows(v, x, by, cw, rows, dpi, ms);
             if let Some(d) = edit {
                 let label = tr(self.lang, "編輯", "Edit");
-                let w = bw(ms, label, dpi);
-                v.push(El::Button(
-                    Rect::new(x + cw - pad - w, by + s(8), w, s(30)),
+                v.push(El::Subtle(
+                    crate::form::row_end_rect(x + cw, by + s(8) + s(15), label, dpi, ms),
                     RHit::Edit(d),
                     label.into(),
-                    false,
                     self.on() && self.editing.is_none() && !self.busy,
                 ));
             }
@@ -786,12 +829,25 @@ impl ReceiversPage {
     }
 
     /// A note under the cards (what to set on the NAS, results).
-    fn note(v: &mut Vec<El<RHit, RField>>, x: i32, y: i32, cw: i32, text: String, tone: Tone, dpi: u32) -> i32 {
-        v.push(El::Text(Rect::new(x, y, cw, scale(20, dpi)), text, Font::Caption, tone));
-        y + scale(26, dpi)
+    /// A line of help below a card; long text wraps.
+    #[allow(clippy::too_many_arguments)]
+    fn note(
+        v: &mut Vec<El<RHit, RField>>,
+        x: i32,
+        y: i32,
+        cw: i32,
+        text: String,
+        tone: Tone,
+        dpi: u32,
+        ms: &dyn Measure,
+    ) -> i32 {
+        let lines = crate::form::para_lines(ms, &text, Font::Caption, cw);
+        let h = scale(18, dpi) * lines + scale(2, dpi);
+        v.push(El::Para(Rect::new(x, y, cw, h), text, Font::Caption, tone));
+        y + h + scale(6, dpi)
     }
 
-    /// Segmented choice: buttons with the selected one highlighted.
+    /// Segmented choice (Tor ui-design §6.2), centred on the row's 32 px line.
     #[allow(clippy::too_many_arguments)]
     fn segments(
         v: &mut Vec<El<RHit, RField>>,
@@ -802,18 +858,7 @@ impl ReceiversPage {
         dpi: u32,
         ms: &dyn Measure,
     ) {
-        let mut bx = x;
-        for (hit, label, sel) in items {
-            let w = bw(ms, label, dpi).max(scale(64, dpi));
-            v.push(El::Button(
-                Rect::new(bx, y, w, scale(32, dpi)),
-                *hit,
-                (*label).into(),
-                *sel,
-                enabled,
-            ));
-            bx += w + scale(6, dpi);
-        }
+        crate::form::segments(v, x, y + scale(2, dpi), items, enabled, dpi, ms);
     }
 
     fn build_area(&self, panel: Rect, dpi: u32, ms: &dyn Measure) -> (Vec<El<RHit, RField>>, i32) {
@@ -924,7 +969,7 @@ impl ReceiversPage {
                         ),
                         (n, None) => (format!("{n}"), Tone::Caution),
                     };
-                    y = Self::note(&mut v, x, y, cw, text, tone, dpi);
+                    y = Self::note(&mut v, x, y, cw, text, tone, dpi, ms);
                 }
             }
             Area::Smtp => {
@@ -998,7 +1043,7 @@ impl ReceiversPage {
                     ),
                     (None, _) => not_managed.into(),
                 };
-                y = Self::note(&mut v, x, y, cw, hint, Tone::Muted, dpi);
+                y = Self::note(&mut v, x, y, cw, hint, Tone::Muted, dpi, ms);
             }
             Area::Syslog => {
                 let rows = [
@@ -1046,7 +1091,7 @@ impl ReceiversPage {
                     ),
                     (None, _) => not_managed.into(),
                 };
-                y = Self::note(&mut v, x, y, cw, hint, Tone::Muted, dpi);
+                y = Self::note(&mut v, x, y, cw, hint, Tone::Muted, dpi, ms);
             }
             Area::Snmp => {
                 let v3 = self.recv.as_ref().and_then(|r| r.snmp_status.v3.clone());
@@ -1141,7 +1186,7 @@ impl ReceiversPage {
                     ),
                     (None, _) => not_managed.into(),
                 };
-                y = Self::note(&mut v, x, y, cw, hint, Tone::Muted, dpi);
+                y = Self::note(&mut v, x, y, cw, hint, Tone::Muted, dpi, ms);
             }
             Area::Webhook => {
                 let token_set = self
@@ -1221,8 +1266,65 @@ impl ReceiversPage {
                         ms,
                     ) + gap;
                 } else {
-                    y = Self::note(&mut v, x, y, cw, not_managed.into(), Tone::Muted, dpi);
+                    y = Self::note(&mut v, x, y, cw, not_managed.into(), Tone::Muted, dpi, ms);
                 }
+            }
+            Area::Ntp => {
+                // What the NAS is told about this PC's clock (Windows Time, read every minute).
+                let ours = |stratum: u8| stratum.saturating_add(1).min(15);
+                let clock = match self.recv.as_ref().and_then(|v| v.ntp_status.clock) {
+                    Some(nlm_core::ntp::Clock::Synced { stratum }) => (
+                        match l {
+                            Lang::En => format!("Synchronized (stratum {})", ours(stratum)),
+                            Lang::Ja => format!("同期済み（階層 {}）", ours(stratum)),
+                            Lang::Zh => format!("已同步（層級 {}）", ours(stratum)),
+                        },
+                        Tone::Ok,
+                    ),
+                    _ => (
+                        tr(
+                            l,
+                            "未同步：Windows 兩天內沒有成功校時（或沒有時間來源），NAS 不會採用這台電腦的時間",
+                            "Not synchronized: Windows has not set the time from a source in two days; the NAS will not take this PC's time",
+                        )
+                        .to_string(),
+                        Tone::Caution,
+                    ),
+                };
+                let rows = [
+                    (
+                        tr(l, "埠（UDP）", "Port (UDP)").to_string(),
+                        saved.ntp.port.to_string(),
+                        Tone::Primary,
+                    ),
+                    (tr(l, "這台電腦的時鐘", "This PC's clock").to_string(), clock.0, clock.1),
+                ];
+                y = self.card(
+                    &mut v,
+                    x,
+                    y,
+                    cw,
+                    tr(l, "時間服務（NTP）", "Time server (NTP)"),
+                    Some(self.status(Area::Ntp)),
+                    Some((RHit::On(Area::Ntp), saved.ntp.enabled)),
+                    &rows,
+                    Some(Dlg::Ntp),
+                    dpi,
+                    ms,
+                ) + gap;
+                let hint = match (host, l) {
+                    (Some(h), Lang::Zh) => format!(
+                        "NAS 端：控制台 → 一般設定 → 時間，選「與網際網路時間伺服器同步」，伺服器填 {h}。只回應允許的傳送者；時間來自這台電腦（由 Windows 校時）。"
+                    ),
+                    (Some(h), Lang::En) => format!(
+                        "On the NAS: General Settings → Time, synchronize with an Internet time server, server {h}. Only allowed senders get an answer; the time is this PC's (kept by Windows)."
+                    ),
+                    (Some(h), Lang::Ja) => format!(
+                        "NAS 側：コントロールパネル → 一般設定 → 時刻で「インターネットタイムサーバーと同期」を選び、サーバーに {h} を入力。許可した送信元にだけ応答します。時刻はこの PC のもの（Windows が同期）です。"
+                    ),
+                    (None, _) => not_managed.into(),
+                };
+                y = Self::note(&mut v, x, y, cw, hint, Tone::Muted, dpi, ms);
             }
             Area::Retention => {
                 let p = self.policy;
@@ -1239,9 +1341,8 @@ impl ReceiversPage {
                     };
                     let ci = begin_card(&mut v, x, y, cw);
                     let hy = card_header(&mut v, x, y, cw, title, Some((desc.into(), Tone::Secondary)), dpi);
-                    let pad = s(m::CARD_PAD);
                     v.push(El::Toggle(
-                        Rect::new(x + cw - pad - s(40), header_mid(y, hy) - s(10), s(40), s(20)),
+                        crate::form::toggle_rect(x + cw, header_mid(y, hy), dpi),
                         RHit::RetOn(i),
                         val.is_some(),
                         self.connected && p.is_some(),
@@ -1249,14 +1350,12 @@ impl ReceiversPage {
                     let mut by = hy;
                     if !rows.is_empty() {
                         by = seam(&mut v, x, hy, cw, dpi);
-                        let ry = value_rows(&mut v, x, by, cw, &rows, dpi);
+                        let ry = value_rows(&mut v, x, by, cw, &rows, dpi, ms);
                         let label = tr(l, "編輯", "Edit");
-                        let w = bw(ms, label, dpi);
-                        v.push(El::Button(
-                            Rect::new(x + cw - pad - w, by + s(8), w, s(30)),
+                        v.push(El::Subtle(
+                            crate::form::row_end_rect(x + cw, by + s(8) + s(15), label, dpi, ms),
                             RHit::Edit(Dlg::Retention(i)),
                             label.into(),
-                            false,
                             self.connected && self.editing.is_none(),
                         ));
                         by = ry + s(6);
@@ -1291,24 +1390,16 @@ impl ReceiversPage {
                     )),
                     dpi,
                 );
-                let pad = s(m::CARD_PAD);
                 let run = tr(l, "立即整理", "Tidy now");
                 let def = tr(l, "還原預設值", "Defaults");
-                let rw = bw(ms, run, dpi);
-                let dw = bw(ms, def, dpi);
-                let by = header_mid(y, hy) - s(15);
-                v.push(El::Button(
-                    Rect::new(x + cw - pad - rw, by, rw, s(30)),
-                    RHit::RunNow,
-                    run.into(),
-                    false,
-                    self.connected && p.is_some(),
-                ));
-                v.push(El::Button(
-                    Rect::new(x + cw - pad - rw - s(8) - dw, by, dw, s(30)),
+                // Row-end flat buttons (Tor ui-design §6.5); "defaults" just left of "tidy".
+                let rr = crate::form::row_end_rect(x + cw, header_mid(y, hy), run, dpi, ms);
+                v.push(El::Subtle(rr, RHit::RunNow, run.into(), self.connected && p.is_some()));
+                let dw = crate::form::flat_w(ms, def, dpi);
+                v.push(El::Subtle(
+                    Rect::new(rr.x - s(4) - dw, rr.y, dw, rr.h),
                     RHit::RetDefaults,
                     def.into(),
-                    false,
                     self.connected && p.is_some_and(|p| p != RetentionPolicy::default()),
                 ));
                 y = end_card(&mut v, ci, hy) + gap;
@@ -1318,7 +1409,7 @@ impl ReceiversPage {
                         Lang::En => format!("Done: {} archived, {} deleted", r.archived, r.deleted),
                         Lang::Ja => format!("整理しました：アーカイブ {} 件、削除 {} 件", r.archived, r.deleted),
                     };
-                    y = Self::note(&mut v, x, y, cw, text, Tone::Ok, dpi);
+                    y = Self::note(&mut v, x, y, cw, text, Tone::Ok, dpi, ms);
                 }
             }
         }
@@ -1337,7 +1428,7 @@ impl ReceiversPage {
             }
         };
         if let Some((t, tone)) = note {
-            y = Self::note(&mut v, x, y, cw, t, tone, dpi);
+            y = Self::note(&mut v, x, y, cw, t, tone, dpi, ms);
         }
         (v, y + s(24))
     }
@@ -1346,7 +1437,6 @@ impl ReceiversPage {
     fn cert_card(&self, v: &mut Vec<El<RHit, RField>>, x: i32, y: i32, cw: i32, dpi: u32, ms: &dyn Measure) -> i32 {
         let s = |n| scale(n, dpi);
         let l = self.lang;
-        let pad = s(m::CARD_PAD);
         let cert = self.recv.as_ref().and_then(|r| r.smtp_status.certificate.clone());
         let ci = begin_card(v, x, y, cw);
         let status = match (&cert, &self.cert_result, self.cert_busy) {
@@ -1370,12 +1460,10 @@ impl ReceiversPage {
         };
         let hy = card_header(v, x, y, cw, tr(l, "TLS 憑證", "TLS certificate"), Some(status), dpi);
         let label = tr(l, "重新產生憑證", "Make a new one");
-        let w = bw(ms, label, dpi);
-        v.push(El::Button(
-            Rect::new(x + cw - pad - w, header_mid(y, hy) - s(15), w, s(30)),
+        v.push(El::Subtle(
+            crate::form::row_end_rect(x + cw, header_mid(y, hy) - s(15) + s(15), label, dpi, ms),
             RHit::RenewCert,
             label.into(),
-            false,
             self.on() && cert.is_some() && !self.cert_busy,
         ));
         let mut by = hy;
@@ -1391,6 +1479,7 @@ impl ReceiversPage {
                     ("SHA-256".into(), c.fingerprint.clone(), Tone::Primary),
                 ],
                 dpi,
+                ms,
             ) + s(6);
         }
         end_card(v, ci, by)
@@ -1408,6 +1497,7 @@ impl ReceiversPage {
             Dlg::Syslog => "Syslog",
             Dlg::Snmp => "SNMP Trap",
             Dlg::Webhook => "Webhook",
+            Dlg::Ntp => tr(l, "時間服務（NTP）", "Time server (NTP)"),
             Dlg::Retention(i) => ret_rule(i, l).0,
         };
         let (dr, y0) = begin_dialog(&mut v, panel, s(720), title, dpi);
@@ -1563,6 +1653,20 @@ impl ReceiversPage {
                     tr(l, "TLS（只用 TCP，RFC 5425）", "TLS (TCP only)"),
                     RHit::Sw(DSw::SyslogTls),
                     d.syslog.tls,
+                );
+                y += s(44);
+            }
+            Dlg::Ntp => {
+                field_row(
+                    &mut v,
+                    x,
+                    y,
+                    cw,
+                    tr(l, "埠（UDP）", "Port (UDP)"),
+                    RField::NtpPort,
+                    "123",
+                    s(120),
+                    dpi,
                 );
                 y += s(44);
             }
@@ -1788,24 +1892,17 @@ impl ReceiversPage {
         let admin = !matches!(dlg, Dlg::Retention(_));
         let save = tr(l, "儲存", "Save");
         let cancel = tr(l, "取消", "Cancel");
-        // Save and Cancel centred under the content (doc §10).
-        let cwid = bw(ms, cancel, dpi).max(s(100));
-        let sw = if admin {
-            nlm_fluent::widgets::admin_button_width(save, dpi, ms)
-        } else {
-            bw(ms, save, dpi)
-        }
-        .max(s(100));
-        let bx = x + (cw - sw - s(8) - cwid) / 2;
-        let sr = Rect::new(bx, y + s(8), sw, s(32));
-        let cr = Rect::new(sr.right() + s(8), y + s(8), cwid, s(32));
-        let _ = pad;
-        v.push(if admin {
-            El::Admin(sr, RHit::Save, save.into(), on)
-        } else {
-            El::Button(sr, RHit::Save, save.into(), false, on)
-        });
-        v.push(El::Button(cr, RHit::Cancel, cancel.into(), false, !self.busy));
+        // Save (primary) and Cancel, centred under the content (Tor ui-design §6.5).
+        let (sr, _) = crate::form::dialog_buttons(
+            &mut v,
+            x,
+            y + s(8),
+            cw,
+            (RHit::Save, save, admin, on),
+            (RHit::Cancel, cancel, !self.busy),
+            dpi,
+            ms,
+        );
         let problem = match dlg {
             Dlg::Retention(i) => self.retention_value(i).err(),
             other => self.compose(other).err(),
@@ -1864,6 +1961,7 @@ impl FormPage for ReceiversPage {
             Some(Dlg::Snmp) if self.draft.snmp.accept_community => vec![SnmpPort, Community],
             Some(Dlg::Snmp) => vec![SnmpPort, V3User, V3AuthPw, V3PrivPw],
             Some(Dlg::Webhook) => vec![WebhookPort, Token],
+            Some(Dlg::Ntp) => vec![NtpPort],
             Some(Dlg::Retention(i)) => vec![Retention(i)],
             None => Vec::new(),
         }
@@ -1966,6 +2064,10 @@ impl FormPage for ReceiversPage {
                     Area::Webhook => {
                         d.webhook.enabled = !d.webhook.enabled;
                         Dlg::Webhook
+                    }
+                    Area::Ntp => {
+                        d.ntp.enabled = !d.ntp.enabled;
+                        Dlg::Ntp
                     }
                     _ => return,
                 };
@@ -2105,6 +2207,8 @@ mod tests {
             syslog_status: SyslogStatus::default(),
             snmp_status: SyslogStatus::default(),
             webhook_status: SyslogStatus::default(),
+            ntp: Default::default(),
+            ntp_status: SyslogStatus::default(),
         }
     }
 
@@ -2206,5 +2310,81 @@ mod tests {
         let t = Theme::new(true, nlm_fluent::theme::Accent::default());
         let mut f = Frame::default();
         p.page_paint(&mut f, panel, 96, &t, &m, None, None);
+    }
+
+    /// The time server: its own card, switch saved right away, port edited in a dialog and
+    /// never shared with another UDP receiver.
+    #[test]
+    fn time_server_card() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 700);
+        let mut p = ReceiversPage::new(Lang::Zh);
+        p.connected = true;
+        let mut v = view();
+        v.snmp.enabled = true;
+        v.ntp_status = SyslogStatus {
+            state: SmtpState::Listening,
+            listen: Some("192.168.137.1:123".into()),
+            received: 4,
+            ..Default::default()
+        };
+        p.apply(UiEvent::Receivers(Box::new(v)));
+        p.area = Area::Ntp;
+        let (els, h) = p.build(panel, 96, &m);
+        assert!(h > 100 && !els.is_empty());
+        assert!(p.status(Area::Ntp).0.contains("192.168.137.1:123"));
+        // The PC clock as Windows Time reports it: not known yet / not synchronised is a
+        // caution (the NAS will not take the time).
+        let clock_row = |els: &[El<RHit, RField>]| {
+            els.iter().any(|e| {
+                matches!(e, El::Text(_, t, _, Tone::Caution) | El::Para(_, t, _, Tone::Caution) if t.contains("未同步"))
+            })
+        };
+        assert!(clock_row(&els));
+        // The long text wraps instead of being cut.
+        assert!(els
+            .iter()
+            .any(|e| matches!(e, El::Para(_, t, _, Tone::Caution) if t.contains("未同步"))));
+        let mut v2 = view();
+        v2.snmp.enabled = true;
+        v2.ntp_status = SyslogStatus {
+            state: SmtpState::Listening,
+            listen: Some("192.168.137.1:123".into()),
+            clock: Some(nlm_core::ntp::Clock::Synced { stratum: 2 }),
+            ..Default::default()
+        };
+        p.apply(UiEvent::Receivers(Box::new(v2)));
+        let (els, _) = p.build(panel, 96, &m);
+        assert!(!clock_row(&els));
+        assert!(els
+            .iter()
+            .any(|e| matches!(e, El::Text(_, t, ..) if t.contains("已同步（層級 3）"))));
+        assert!(p.summaries().iter().any(|(a, _)| *a == Area::Ntp));
+        p.click(RHit::On(Area::Ntp));
+        match p.commands.last().cloned() {
+            Some(UiCommand::ApplyConfig(c)) => match *c {
+                ConfigChange::Receivers { ntp, .. } => assert!(ntp.enabled && ntp.port == 123),
+                other => panic!("{other:?}"),
+            },
+            c => panic!("{c:?}"),
+        }
+        p.apply(UiEvent::NetworkApplied(Ok(vec![])));
+        p.apply(UiEvent::NtpStatus(SyslogStatus::default()));
+        p.click(RHit::Edit(Dlg::Ntp));
+        assert_eq!(p.order(), vec![RField::NtpPort]);
+        assert!(p.modal(panel, 96, &m).is_some());
+        p.draft.ntp.enabled = true;
+        p.form.refresh(RField::NtpPort, "162");
+        p.click(RHit::Save);
+        assert!(matches!(p.result, Some(Err(_))), "SNMP has UDP 162");
+        p.form.refresh(RField::NtpPort, "1123");
+        p.click(RHit::Save);
+        match p.commands.last().cloned() {
+            Some(UiCommand::ApplyConfig(c)) => match *c {
+                ConfigChange::Receivers { ntp, .. } => assert_eq!(ntp.port, 1123),
+                other => panic!("{other:?}"),
+            },
+            c => panic!("{c:?}"),
+        }
     }
 }

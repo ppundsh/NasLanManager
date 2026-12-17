@@ -195,6 +195,8 @@ pub struct Query {
     pub until: Option<i64>,
     pub before_id: Option<i64>,
     pub limit: u32,
+    /// Unread ones first (then newest first in each group). Not for paging with `before_id`.
+    pub unread_first: bool,
 }
 
 impl Default for Query {
@@ -209,6 +211,7 @@ impl Default for Query {
             since: None,
             until: None,
             before_id: None,
+            unread_first: false,
             limit: 100,
         }
     }

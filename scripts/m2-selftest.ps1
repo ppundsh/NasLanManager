@@ -92,7 +92,8 @@ function SetMode([string]$mode, [string]$cidr = $HostCidr, $smtp = (Smtp), [bool
     $v3 = [pscustomobject]@{ user = $(if ($v3Auth) { 'selftest' } else { '' }); auth = $(if ($v3Auth) { $v3Auth } else { 'none' }); privacy = $v3Priv }
     $snmp = [pscustomobject]@{ enabled = $syslog; port = 162; accept_community = $community; community = 'public'; v3 = $v3; min_severity = 'warning' }
     $hook = [pscustomobject]@{ enabled = $webhook; port = 8088; tls = $webhookTls; require_token = $true; min_severity = 'info' }
-    foreach ($kv in @(@('smtp', $smtp), @('syslog', $sys), @('senders', $senders), @('snmp', $snmp), @('webhook', $hook))) {
+    $ntp = [pscustomobject]@{ enabled = $syslog; port = 123 }
+    foreach ($kv in @(@('smtp', $smtp), @('syslog', $sys), @('senders', $senders), @('snmp', $snmp), @('webhook', $hook), @('ntp', $ntp))) {
         if ($c.PSObject.Properties.Name -contains $kv[0]) { $c.($kv[0]) = $kv[1] }
         else { $c | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] }
     }
@@ -426,6 +427,22 @@ RunCli @('nas') | Out-Null
     Check 'config saved (v3 off)' ((SetMode 'managed_with_nat').Code -eq 0)
     Check 'v3 passwords cleared' (((RunCli @('snmp', 'password', 'auth', '--clear')).Code -eq 0) -and ((RunCli @('snmp', 'password', 'priv', '--clear')).Code -eq 0))
 
+    Log '== time server (NTP)'
+    Check 'NTP firewall rule exists' ($null -ne (Get-NetFirewallRule -DisplayName 'NasLanManager-NTP' -ErrorAction SilentlyContinue))
+    Check 'NTP listening' (WaitListening 'ntp')
+    # The answer follows Windows Time: synchronised -> stratum 2-15; otherwise stratum 16 and
+    # "server clock not synchronized" (the NAS will not take the time).
+    $w32 = Get-Service W32Time -ErrorAction SilentlyContinue
+    Log ("W32Time: {0} ({1})" -f $w32.Status, $w32.StartType)
+    Start-Sleep -Seconds 2
+    $r = RunCli @('ntp', 'query', $hostIp)
+    Check 'NTP answers' (($r.Code -eq 0) -and ($r.Text -match 'stratum \d+'))
+    if ($w32.Status -ne 'Running') {
+        Check 'NTP says not synchronized (W32Time stopped)' ($r.Text -match 'stratum 16' -and $r.Text -match 'not synchronized')
+    }
+    if ($w32.Status -eq 'Running') { Check 'W32Time still running' ((Get-Service W32Time).Status -eq 'Running') }
+    RunCli @('ntp') | Out-Null
+
     Log '== webhook receiver (HTTP, then HTTPS)'
     $token = "selftest-token-$stamp"
     $auth = @{ Authorization = "Bearer $token" }
@@ -551,6 +568,7 @@ RunCli @('nas') | Out-Null
     Check 'syslog off' ((& $cli syslog | Out-String) -match 'state\s+off')
     Check 'SNMP off' ((& $cli snmp | Out-String) -match 'state\s+off')
     Check 'SNMP rule gone' ($null -eq (Get-NetFirewallRule -DisplayName 'NasLanManager-SNMP' -ErrorAction SilentlyContinue))
+    Check 'NTP rule gone' ($null -eq (Get-NetFirewallRule -DisplayName 'NasLanManager-NTP' -ErrorAction SilentlyContinue))
     Check 'DHCP still running' ((& $cli dhcp | Out-String) -match 'state\s+running')
 
     # --- another subnet and back (editable host address) -----------------------------------

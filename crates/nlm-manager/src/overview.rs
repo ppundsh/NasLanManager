@@ -3,7 +3,9 @@
 //! power state, the last 24 hours) and the receivers and forwarding. Each card opens its page.
 
 use crate::bridge::{OverviewData, UiCommand, UiEvent};
-use crate::form::{bw, chart_probe, donut, duration, legend, time_chart, El, Form, FormPage, Series, Tone};
+use crate::form::{
+    bw, chart_probe, donut, duration, event_icons, event_markers, legend, time_chart, El, Form, FormPage, Series, Tone,
+};
 use crate::text::{tr, Lang};
 use crate::ui::{Page, ServiceView};
 use nlm_core::config::NetworkMode;
@@ -571,8 +573,8 @@ impl OverviewPage {
         let rows = [
             (
                 tr(l, "剩餘時間", "Runtime").to_string(),
-                vals.battery_runtime
-                    .map(|r| duration(l, r.max(0.0) as u64))
+                vals.runtime()
+                    .map(|(r, _)| duration(l, r.max(0.0) as u64))
                     .unwrap_or_else(|| "—".into()),
                 Tone::Primary,
             ),
@@ -630,6 +632,11 @@ impl OverviewPage {
                 .filter(|w| w[0].status.split_whitespace().any(|f| f == "OB"))
                 .map(|w| (w[0].ts, w[1].ts, Tone::Caution))
                 .collect();
+            let off = self.utc_offset;
+            let markers = crate::ups::UpsPage::markers(d.and_then(|d| d.ups.as_ref()));
+            let marks = event_markers(v, area, dpi, s(34), t0, t1, &markers, &|ts| {
+                crate::inbox::full_time(ts, off)
+            });
             let (charge, load) = (pts(&|x| x.charge), pts(&|x| x.load));
             time_chart(
                 v,
@@ -647,28 +654,33 @@ impl OverviewPage {
                         points: charge.clone(),
                         tone: Tone::Accent,
                         width: s(2) as f32,
+                        gap_zero: false,
                     },
                     Series {
                         points: load.clone(),
                         tone: Tone::Secondary,
                         width: s(2) as f32,
+                        gap_zero: true,
                     },
                 ],
             );
-            let off = self.utc_offset;
-            v.push(El::Probe(Box::new(chart_probe(
-                area,
-                s(34),
-                t0,
-                t1,
-                0.0,
-                100.0,
-                &[
-                    (tr(l, "電量", "Charge"), " %", &charge, Tone::Accent),
-                    (tr(l, "負載", "Load"), " %", &load, Tone::Secondary),
-                ],
-                &|ts| crate::inbox::full_time(ts, off),
-            ))));
+            event_icons(v, area, dpi, s(34), t0, t1, &markers);
+            v.push(El::Probe(Box::new(
+                chart_probe(
+                    area,
+                    s(34),
+                    t0,
+                    t1,
+                    0.0,
+                    100.0,
+                    &[
+                        (tr(l, "電量", "Charge"), " %", &charge, Tone::Accent),
+                        (tr(l, "負載", "Load"), " %", &load, Tone::Secondary),
+                    ],
+                    &|ts| crate::inbox::full_time(ts, off),
+                )
+                .with_markers(marks),
+            )));
             v.push(El::Text(
                 Rect::new(area.x, r.bottom() - s(26), s(160), s(20)),
                 tr(l, "過去 24 小時", "Last 24 hours").into(),

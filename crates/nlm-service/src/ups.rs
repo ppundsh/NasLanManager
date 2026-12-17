@@ -34,6 +34,10 @@ const STATE_SELF_TEST_RUN: &str = "state.ups.selftest.run";
 
 /// Which UPS the records belong to, and since when: `{"id": …, "since": unix}`.
 const STATE_IDENTITY: &str = "state.ups.identity";
+/// [`nlm_core::ups::RuntimeCalibration`] learned from real discharges.
+const STATE_CALIBRATION: &str = "state.ups.calibration";
+/// History looked at after each discharge (it has to contain the whole discharge).
+const CALIBRATION_LOOKBACK: i64 = 7 * 86_400;
 
 #[derive(Default, Clone)]
 struct Identity {
@@ -84,7 +88,25 @@ pub fn values(d: &UpsData) -> UpsValues {
         output_frequency: d.output_frequency,
         output_current: d.output_current,
         vars: d.all_vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        runtime_calibrated: None,
     }
+}
+
+fn save_calibration(app: &App, c: &nlm_core::ups::RuntimeCalibration) {
+    if let Ok(j) = serde_json::to_vec(c) {
+        let _ = app.set_secret(STATE_CALIBRATION, Some(&j));
+    }
+}
+
+/// `data` for the shutdown check, and the learned runtime: `battery.runtime` becomes the
+/// shorter of the UPS's estimate and the one learned from real discharges.
+pub fn calibrated(data: &UpsData, c: Option<&nlm_core::ups::RuntimeCalibration>) -> (UpsData, Option<f64>) {
+    let est = c.and_then(|c| c.estimate(data.battery_charge?, data.ups_load.unwrap_or(0.0)));
+    let mut d = data.clone();
+    if let Some(e) = est {
+        d.battery_runtime = Some(d.battery_runtime.map_or(e, |r| r.min(e)));
+    }
+    (d, est)
 }
 
 fn policy(c: &UpsConfig) -> ShutdownConfig {
@@ -123,6 +145,7 @@ pub struct UpsHandle {
     status: Arc<Mutex<UpsStatus>>,
     nudge: Arc<Notify>,
     cancel: Arc<AtomicBool>,
+    reset_calibration: Arc<AtomicBool>,
     /// Unix time a battery test was started from here (0: none).
     test_started: Arc<std::sync::atomic::AtomicI64>,
 }
@@ -146,6 +169,12 @@ impl UpsHandle {
     pub fn cancel_shutdown(&self) {
         self.cancel.store(true, Ordering::SeqCst);
         nlm_netcfg::power::abort();
+        self.nudge.notify_one();
+    }
+
+    /// Forget the learned runtime (picked up at the next poll).
+    pub fn reset_calibration(&self) {
+        self.reset_calibration.store(true, Ordering::SeqCst);
         self.nudge.notify_one();
     }
 }
@@ -289,12 +318,38 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> UpsHandle {
                 stored = found;
             }
         }
+        // Runtime learned from real discharges; the first time, from the whole history (the
+        // outage of 2026-12-14 is in it).
+        let mut calib: Option<nlm_core::ups::RuntimeCalibration> = app
+            .secret(STATE_CALIBRATION)
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .or_else(|| {
+                let all = app
+                    .store()
+                    .ups_history(now() - RETENTION_DAYS as i64 * 86_400, usize::MAX)
+                    .ok()?;
+                let c = nlm_core::ups::RuntimeCalibration::from_history(&all)?;
+                info!("ups: runtime calibrated from the history ({} discharges)", c.discharges);
+                save_calibration(&app, &c);
+                Some(c)
+            });
+        // Look again once the UPS is back on mains (and once at start).
+        let mut calib_check = true;
         update(&app, &h, |s| {
             s.power = nlm_netcfg::power::capabilities();
             s.self_test = stored;
             s.events = events;
+            s.calibration = calib;
         });
         loop {
+            // A reset is kept as "nothing learned before now", whether or not the UPS is on.
+            if h.reset_calibration.swap(false, Ordering::SeqCst) {
+                let c = nlm_core::ups::RuntimeCalibration::reset_at(now());
+                save_calibration(&app, &c);
+                calib = Some(c);
+                update(&app, &h, |s| s.calibration = calib);
+                log_event(&app, &h, "info", "已清除依實際放電學得的剩餘時間");
+            }
             let cfg = app.config().await.ups;
             let password = app
                 .secret(SECRET_PASSWORD)
@@ -366,7 +421,10 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> UpsHandle {
             let t = now();
             match poll {
                 Ok(data) => {
-                    let v = values(&data);
+                    let mut v = values(&data);
+                    // The shutdown check uses the shorter of the UPS's and the learned runtime.
+                    let (effective, est) = calibrated(&data, calib.as_ref());
+                    v.runtime_calibrated = est;
                     if lost_reported {
                         notify(
                             &app,
@@ -569,6 +627,32 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> UpsHandle {
                             Err(e) => warn!("ups: storing history failed: {e}"),
                         }
                     }
+                    if v.on_battery() {
+                        calib_check = true;
+                    } else if calib_check {
+                        calib_check = false;
+                        let recent = app
+                            .store()
+                            .ups_history(t - CALIBRATION_LOOKBACK, usize::MAX)
+                            .unwrap_or_default();
+                        let mut c = calib.unwrap_or_default();
+                        if c.update_from(&recent) {
+                            save_calibration(&app, &c);
+                            let full = c.estimate(100.0, v.load.unwrap_or(0.0)).unwrap_or(0.0);
+                            info!(
+                                "ups: runtime calibrated again (k = {:.0}, {} discharges)",
+                                c.k, c.discharges
+                            );
+                            log_event(
+                                &app,
+                                &h,
+                                "info",
+                                format!("已依實際放電重新估計剩餘時間：滿電、目前負載約 {:.0} 分鐘", full / 60.0),
+                            );
+                            calib = Some(c);
+                            update(&app, &h, |s| s.calibration = calib);
+                        }
+                    }
                     if t - last_prune > 86_400 {
                         let _ = app.store().prune_ups_history(t - RETENTION_DAYS as i64 * 86_400);
                         // Past a week the charts show no finer detail than half an hour.
@@ -599,7 +683,7 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> UpsHandle {
                         .await;
                     }
                     let was_pending = tracker.is_pending();
-                    let decision = tracker.evaluate(&policy(&cfg), &data, cfg.poll_secs as u64);
+                    let decision = tracker.evaluate(&policy(&cfg), &effective, cfg.poll_secs as u64);
                     let action = cfg.shutdown.action;
                     let countdown = match decision {
                         Decision::Warn(n) => {
@@ -657,7 +741,7 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> UpsHandle {
                         }
                         Decision::Idle => None,
                     };
-                    if !ShutdownTracker::is_critical(&policy(&cfg), &data) {
+                    if !ShutdownTracker::is_critical(&policy(&cfg), &effective) {
                         user_cancelled = false;
                     }
                     let cancelled = user_cancelled;
@@ -809,10 +893,7 @@ pub async fn commands(app: &App, run: Option<&str>) -> Result<Vec<String>, Strin
     c.connect().await.map_err(|e| e.to_string())?;
     let r = match run {
         Some(cmd) => {
-            if !cmd
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-')
-            {
+            if !nlm_core::ups::is_command_name(cmd) {
                 return Err("invalid command".into());
             }
             info!("ups: INSTCMD {} {cmd}", cfg.ups_name);
@@ -830,7 +911,11 @@ pub async fn commands(app: &App, run: Option<&str>) -> Result<Vec<String>, Strin
             }
             r
         }
-        None => c.list_ups_commands(&cfg.ups_name).await,
+        // The names are the server's text: only plain command names reach the control center.
+        None => c
+            .list_ups_commands(&cfg.ups_name)
+            .await
+            .map(|v| v.into_iter().filter(|n| nlm_core::ups::is_command_name(n)).collect()),
     }
     .map_err(|e| e.to_string());
     let _ = c.disconnect().await;
@@ -841,6 +926,38 @@ pub async fn commands(app: &App, run: Option<&str>) -> Result<Vec<String>, Strin
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// With a learned calibration the shutdown check uses the shorter of the UPS's estimate
+    /// and the learned one (2026-12-14: UPS 40 min, real 30); without one, the UPS's.
+    #[test]
+    fn shutdown_uses_the_shorter_runtime() {
+        let data = UpsData {
+            battery_charge: Some(100.0),
+            battery_runtime: Some(2400.0),
+            ups_load: Some(15.0),
+            ..Default::default()
+        };
+        let c = nlm_core::ups::RuntimeCalibration {
+            k: 18.0, // 18 × 100 / 15 = 120 s
+            discharges: 1,
+            last_at: 1,
+        };
+        let (d, est) = calibrated(&data, Some(&c));
+        assert_eq!(est, Some(120.0));
+        assert_eq!(d.battery_runtime, Some(120.0));
+        // The UPS's own estimate when it is shorter.
+        let generous = nlm_core::ups::RuntimeCalibration { k: 1800.0, ..c };
+        assert_eq!(calibrated(&data, Some(&generous)).0.battery_runtime, Some(2400.0));
+        // No UPS estimate: the learned one.
+        let none = UpsData {
+            battery_runtime: None,
+            ..data.clone()
+        };
+        assert_eq!(calibrated(&none, Some(&c)).0.battery_runtime, Some(120.0));
+        // Nothing learned: unchanged.
+        let (same, est) = calibrated(&data, None);
+        assert_eq!((same.battery_runtime, est), (Some(2400.0), None));
+    }
 
     /// A NUT server answering LIST UPS / LIST VAR from a shared status string.
     async fn fake_nut(status: Arc<Mutex<(String, f64)>>) -> u16 {

@@ -21,21 +21,34 @@ pub const SECRET_USERNAME: &str = "nas.username";
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// Failed polls before the NAS counts as unreachable.
 const LOST_AFTER: u32 = 2;
+/// Disks read from one answer (a QNAP has at most a few dozen bays, expansion units included).
+const MAX_DISKS: usize = 64;
 
 // ------------------------------------------------------------------------------- XML
 
 /// Contents of the first `<name>…</name>` (or None); CDATA unwrapped, entities decoded.
 pub fn tag(xml: &str, name: &str) -> Option<String> {
-    blocks(xml, name).into_iter().next().map(text)
+    first_block(xml, name).map(text)
+}
+
+/// The first `<name>…</name>` only: stops there (callers that need one element must not
+/// scan the rest of a hostile document).
+pub fn first_block<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    blocks_max(xml, name, 1).into_iter().next()
 }
 
 /// All `<name>…</name>` (also `<name attr="…">`), not nested in each other.
 pub fn blocks<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+    blocks_max(xml, name, usize::MAX)
+}
+
+fn blocks_max<'a>(xml: &'a str, name: &str, max: usize) -> Vec<&'a str> {
     let open = format!("<{name}");
     let close = format!("</{name}>");
     let mut out = Vec::new();
     let mut rest = xml;
-    while let Some(i) = rest.find(&open) {
+    while out.len() < max {
+        let Some(i) = rest.find(&open) else { break };
         let after = &rest[i + open.len()..];
         // "<name>" or "<name …>", not "<nameOther>".
         if !after.starts_with(['>', ' ', '/', '\t', '\n', '\r']) {
@@ -131,8 +144,9 @@ pub fn leaves(xml: &str) -> Vec<(String, String)> {
             rest = &after[gt + 1..];
             continue;
         }
-        let bodies = blocks(&rest[i..], name);
-        let Some(body) = bodies.first().copied() else { break };
+        let Some(body) = first_block(&rest[i..], name) else {
+            break;
+        };
         // Advance past this element: `body` is a slice of `rest` (checked anyway: a hostile
         // NAS controls this text).
         let body_end = (body.as_ptr() as usize)
@@ -229,7 +243,7 @@ pub fn parse_sysinfo(xml: &str) -> NasSystem {
 }
 
 pub fn parse_disks(xml: &str) -> Vec<NasDisk> {
-    let info = blocks(xml, "Disk_Info").into_iter().next().unwrap_or(xml);
+    let info = first_block(xml, "Disk_Info").unwrap_or(xml);
     blocks(info, "entry")
         .into_iter()
         .filter_map(|e| {
@@ -237,9 +251,7 @@ pub fn parse_disks(xml: &str) -> Vec<NasDisk> {
             if model.is_empty() || model == "--" {
                 return None;
             }
-            let temp = blocks(e, "Temperature")
-                .into_iter()
-                .next()
+            let temp = first_block(e, "Temperature")
                 .and_then(|t| tag(t, "oC").or_else(|| Some(text(t))))
                 .as_deref()
                 .and_then(number);
@@ -269,6 +281,7 @@ pub fn parse_disks(xml: &str) -> Vec<NasDisk> {
                 temp_c: temp,
             })
         })
+        .take(MAX_DISKS)
         .collect()
 }
 
@@ -822,6 +835,29 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> NasHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hostile NAS answer of many same-named siblings is read in linear time (each child
+    /// once), not by rescanning the rest of the document for every child.
+    #[test]
+    fn many_siblings_are_read_in_linear_time() {
+        let body = "<a>1</a>".repeat(32 * 1024);
+        let started = std::time::Instant::now();
+        let v = leaves(&body);
+        assert_eq!(v.len(), 32 * 1024);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A hostile NAS cannot create an unbounded number of disks (and notifications).
+    #[test]
+    fn disk_count_is_capped() {
+        let one = |i: usize| format!("<entry><HDNo>{i}</HDNo><Model>M</Model><Serial>S{i}</Serial></entry>");
+        let xml = format!("<Disk_Info>{}</Disk_Info>", (0..500).map(one).collect::<String>());
+        assert_eq!(parse_disks(&xml).len(), MAX_DISKS);
+    }
 
     /// Inputs that once crashed the NAS reader (fuzzing, docs/security-review.zh-TW.md).
     #[test]

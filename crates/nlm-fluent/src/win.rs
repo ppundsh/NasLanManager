@@ -17,7 +17,7 @@ use windows::Win32::Foundation::SIZE;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmDefWindowProc, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
+    DwmDefWindowProc, DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -43,16 +43,17 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK,
-    VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, IsZoomed, KillTimer, LoadCursorW,
     PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
     CS_VREDRAW, CW_USEDEFAULT, HTCAPTION, HTCLIENT, HTTOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO,
-    NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CYCAPTION, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    NCCALCSIZE_PARAMS, SIZE_MINIMIZED, SM_CXPADDEDBORDER, SM_CYCAPTION, SM_CYSIZEFRAME, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 const WM_NCCALCSIZE: u32 = 0x0083;
@@ -109,7 +110,7 @@ pub trait App {
     fn wheel(&mut self, _delta: i32, _x: i32, _y: i32, _cx: &EventCx) -> bool {
         false
     }
-    /// True while an animation is running (a 16 ms timer repaints the window).
+    /// True while an animation is running (the window repaints at every display refresh).
     fn animating(&self, _now: Instant) -> bool {
         false
     }
@@ -118,6 +119,12 @@ pub trait App {
     }
     /// I-beam cursor (over a text box).
     fn text_cursor(&self, _x: i32, _y: i32) -> bool {
+        false
+    }
+    /// A control in the title bar at (x, y) (y is negative there: coordinates are below the
+    /// title bar, as for the other handlers). It gets the pointer; the rest of the title bar
+    /// stays a caption (drag to move, double-click to maximise).
+    fn titlebar_client(&self, _x: i32, _y: i32) -> bool {
         false
     }
     /// Keyboard input. Return what to repaint and, for copy / cut, the clipboard text.
@@ -425,6 +432,8 @@ struct State {
     htheme: HTHEME,
     tracking: bool,
     timer: bool,
+    /// Repaints at every display refresh while animating (see [`Pacer`]).
+    pacer: Option<Pacer>,
     /// High surrogate waiting for its pair (WM_CHAR delivers UTF-16 units).
     surrogate: Option<u16>,
     /// The back buffer, kept between paints and made again only when the size changes.
@@ -536,14 +545,107 @@ fn lparam_xy(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
 }
 
+/// Frame pacing for animations. A 16 ms `SetTimer` fires on the 15.6 ms system tick, so it
+/// came every 31 ms (about 32 frames a second, unevenly): animations looked jerky. Instead a
+/// thread waits for each DWM composition (`DwmFlush`, the display refresh) and asks for a
+/// repaint, so frames follow the display. While nothing moves the thread is parked.
+struct Pacer {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    thread: std::thread::Thread,
+    /// Kept only for tests (the thread is never joined: it ends by itself).
+    #[allow(dead_code)]
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+const PACER_OFF: u8 = 0;
+const PACER_ON: u8 = 1;
+const PACER_QUIT: u8 = 2;
+
+impl Pacer {
+    fn start(hwnd: HWND) -> Option<Pacer> {
+        Pacer::spawn(hwnd.0 as isize, true)
+    }
+
+    /// The thread for window `raw`, running or parked.
+    fn spawn(raw: isize, on: bool) -> Option<Pacer> {
+        use std::sync::atomic::Ordering;
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(if on { PACER_ON } else { PACER_OFF }));
+        let flag = state.clone();
+        let join = std::thread::Builder::new()
+            .name("nlm-frame-pacer".into())
+            .spawn(move || loop {
+                match flag.load(Ordering::Acquire) {
+                    PACER_QUIT => break,
+                    PACER_OFF => {
+                        std::thread::park();
+                        continue;
+                    }
+                    _ => {}
+                }
+                let t = Instant::now();
+                // SAFETY: plain calls; the window handle may be stale (then they fail).
+                let flushed = unsafe { DwmFlush() }.is_ok();
+                if !flushed || t.elapsed() < std::time::Duration::from_millis(1) {
+                    // No composition (remote session): about 60 frames a second.
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+                if flag.load(Ordering::Acquire) != PACER_ON {
+                    continue;
+                }
+                let hwnd = HWND(raw as *mut core::ffi::c_void);
+                if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool() {
+                    break; // the window is gone
+                }
+            })
+            .ok()?;
+        Some(Pacer {
+            state,
+            thread: join.thread().clone(),
+            join: Some(join),
+        })
+    }
+
+    fn set(&self, on: bool) {
+        let v = if on { PACER_ON } else { PACER_OFF };
+        self.state.store(v, std::sync::atomic::Ordering::Release);
+        if on {
+            self.thread.unpark();
+        }
+    }
+}
+
+impl Drop for Pacer {
+    /// The window is gone: the thread ends (also when parked).
+    fn drop(&mut self) {
+        self.state.store(PACER_QUIT, std::sync::atomic::Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+/// Frames are wanted while something moves, but never for a minimised window (nothing is
+/// shown, and Windows sends it no WM_PAINT to stop the pacer).
+fn pacing_wanted(animating: bool, minimised: bool) -> bool {
+    animating && !minimised
+}
+
 unsafe fn update_timer(hwnd: HWND, st: &mut State) {
-    let want = st.app.animating(Instant::now());
-    if want && !st.timer {
-        SetTimer(Some(hwnd), ANIM_TIMER, 16, None);
-        st.timer = true;
-    } else if !want && st.timer {
-        let _ = KillTimer(Some(hwnd), ANIM_TIMER);
-        st.timer = false;
+    let want = pacing_wanted(st.app.animating(Instant::now()), IsIconic(hwnd).as_bool());
+    if want == st.timer {
+        return;
+    }
+    st.timer = want;
+    match (&st.pacer, want) {
+        (Some(p), _) => p.set(want),
+        (None, true) => {
+            st.pacer = Pacer::start(hwnd);
+            if st.pacer.is_none() {
+                // No thread: the old timer (about 32 frames a second).
+                SetTimer(Some(hwnd), ANIM_TIMER, 16, None);
+            }
+        }
+        (None, false) => {
+            let _ = KillTimer(Some(hwnd), ANIM_TIMER);
+        }
     }
 }
 
@@ -559,6 +661,30 @@ unsafe fn copy_out(bits: *const u32, w: i32, r: Rect) -> Vec<u32> {
         out.extend_from_slice(std::slice::from_raw_parts(row, r.w as usize));
     }
     out
+}
+
+/// Mixes what was drawn into `r` with the saved pixels from before: `alpha` 1 keeps the new
+/// pixels, 0 the old ones. The surface is premultiplied, so a per-channel mix is exact.
+unsafe fn blend_back(bits: *mut u32, w: i32, r: Rect, saved: &[u32], alpha: f32) {
+    let a = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    for y in r.y..r.bottom() {
+        let row = bits.add((y * w) as usize);
+        let src = &saved[((y - r.y) * r.w) as usize..][..r.w as usize];
+        for x in r.x..r.right() {
+            let new = *row.add(x as usize);
+            let old = src[(x - r.x) as usize];
+            if new == old {
+                continue;
+            }
+            let mut out = 0u32;
+            for shift in [0u32, 8, 16, 24] {
+                let (n, o) = ((new >> shift) & 0xFF, (old >> shift) & 0xFF);
+                let v = (o * (256 - a) + n * a) >> 8;
+                out |= v.min(255) << shift;
+            }
+            *row.add(x as usize) = out;
+        }
+    }
 }
 
 /// Puts back the saved pixels of `r` everywhere except inside `keep`.
@@ -621,6 +747,7 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
             color: t.text_primary,
             align: Align::Left,
             single_line: true,
+            alpha: 1.0,
         };
         frame.ops.insert(0, Op::Text(title));
 
@@ -641,16 +768,23 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
                         (Some(c), Some(a)) => a.intersect(&c).map(|v| (a, (v != a).then_some(v))),
                     };
                     let Some((area, partial)) = visible else { continue };
-                    let backup = partial.map(|_| {
+                    // A faded text (Tor ui-design §5.2) also needs the pixels from before.
+                    let fading = text.alpha < 1.0;
+                    let backup = (partial.is_some() || fading).then(|| {
                         let _ = GdiFlush();
                         copy_out(bits as *const u32, w, area)
                     });
                     draw_text(mem, st.htheme, &mut st.fonts, dpi, text);
                     gdi_pending = true;
-                    if let (Some(keep), Some(saved)) = (partial, backup) {
+                    if let Some(saved) = &backup {
                         let _ = GdiFlush();
                         gdi_pending = false;
-                        restore_outside(bits, w, area, keep, &saved);
+                        if fading {
+                            blend_back(bits, w, area, saved, text.alpha);
+                        }
+                        if let Some(keep) = partial {
+                            restore_outside(bits, w, area, keep, saved);
+                        }
                     }
                 }
                 other => {
@@ -704,7 +838,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !IsZoomed(hwnd).as_bool() && pt.y < resize_frame_h(hwnd) {
                 return LRESULT(HTTOP as isize);
             }
-            if pt.y < titlebar_h(hwnd) {
+            let tb = titlebar_h(hwnd);
+            if pt.y < tb {
+                // A title-bar control (the page search box, Tor ui-design §7.1) is client area.
+                if with_state(hwnd, |st| st.app.titlebar_client(pt.x, pt.y - tb)) == Some(true) {
+                    return hit;
+                }
                 return LRESULT(HTCAPTION as isize);
             }
             hit
@@ -717,7 +856,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_SIZE => {
-            repaint(hwnd);
+            if wp.0 as u32 == SIZE_MINIMIZED {
+                // Minimised: no frames, and the window-sized pixel buffer is let go (it is
+                // made again at the next paint after restoring).
+                let _ = with_state(hwnd, |st| {
+                    update_timer(hwnd, st);
+                    st.surface = None;
+                });
+            } else {
+                repaint(hwnd);
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -875,7 +1023,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return LRESULT(1);
                 }
             }
-            let beam = pt.y >= tb && with_state(hwnd, |st| st.app.text_cursor(pt.x, pt.y - tb)) == Some(true);
+            let beam = with_state(hwnd, |st| {
+                (pt.y >= tb || st.app.titlebar_client(pt.x, pt.y - tb)) && st.app.text_cursor(pt.x, pt.y - tb)
+            }) == Some(true);
             if beam {
                 if let Ok(c) = LoadCursorW(None, IDC_IBEAM) {
                     SetCursor(Some(c));
@@ -897,6 +1047,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     VK_RETURN => Some(Key::Enter),
                     VK_ESCAPE => Some(Key::Escape),
                     VK_TAB => Some(Key::Tab { shift }),
+                    VK_UP => Some(Key::Up),
+                    VK_DOWN => Some(Key::Down),
                     _ => None,
                 }
             } else {
@@ -1115,6 +1267,7 @@ pub fn open(app: Box<dyn App>) -> Option<isize> {
             htheme: OpenThemeData(Some(hwnd), w!("WINDOW")),
             tracking: false,
             timer: false,
+            pacer: None,
             surrogate: None,
             surface: None,
         };
@@ -1175,5 +1328,32 @@ pub fn set_title(hwnd: isize, title: &str) {
     // SAFETY: plain call on our own window; a destroyed one just fails.
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(HWND(hwnd as *mut core::ffi::c_void), &t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pacer's thread ends when the window's state is dropped, also while parked (it
+    /// used to park forever after a window closed).
+    #[test]
+    fn pacer_thread_ends_when_dropped() {
+        let mut p = Pacer::spawn(0, false).expect("a thread");
+        let join = p.join.take().expect("its handle");
+        drop(p);
+        let started = Instant::now();
+        while !join.is_finished() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(2), "still running");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Nothing is repainted for a minimised window, even mid-animation.
+    #[test]
+    fn no_frames_while_minimised() {
+        assert!(pacing_wanted(true, false));
+        assert!(!pacing_wanted(true, true));
+        assert!(!pacing_wanted(false, false));
     }
 }

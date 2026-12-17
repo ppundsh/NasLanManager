@@ -110,7 +110,7 @@ pub fn ups_line(l: Lang, st: Option<&UpsStatus>) -> String {
                     Lang::Zh => format!("電量 {c:.0}%"),
                 });
             }
-            if let Some(r) = v.battery_runtime {
+            if let Some((r, _)) = v.runtime() {
                 let m = (r / 60.0).round();
                 parts.push(match l {
                     Lang::En => format!("{m:.0} min left"),

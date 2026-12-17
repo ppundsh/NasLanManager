@@ -201,6 +201,22 @@ impl SyslogHandle {
     }
 }
 
+/// As [`update`], for counters a flood can drive (refused, filtered, rate limited): the
+/// status changes every time, the event goes out at most once a second.
+fn count(app: &App, h: &SyslogHandle, f: impl FnOnce(&mut SyslogStatus)) {
+    let st = {
+        let mut st = h.status.lock().unwrap_or_else(|p| p.into_inner());
+        f(&mut st);
+        st.clone()
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    if h.guard.status_due("Syslog", now_ms) {
+        let _ = app.event_sender().send(Event::Syslog(st));
+    }
+}
+
 fn update(app: &App, h: &SyslogHandle, f: impl FnOnce(&mut SyslogStatus)) {
     let changed = {
         let mut st = h.status.lock().unwrap_or_else(|p| p.into_inner());
@@ -275,7 +291,7 @@ impl Sink {
         if v == Verdict::Allowed {
             return true;
         }
-        update(&self.app, &self.h, |s| {
+        count(&self.app, &self.h, |s| {
             s.refused += 1;
             s.last_refused = Some(format!("{peer}: {}", v.describe()));
         });
@@ -306,13 +322,13 @@ impl Sink {
         };
         let sev = m.severity.map(Severity::from_syslog).unwrap_or(Severity::Notice);
         if sev < self.min {
-            update(&self.app, &self.h, |s| s.filtered += 1);
+            count(&self.app, &self.h, |s| s.filtered += 1);
             return;
         }
         let t = now();
         let allowed = self.rate.lock().unwrap_or_else(|p| p.into_inner()).allow(t);
         if !allowed {
-            update(&self.app, &self.h, |s| s.rate_limited += 1);
+            count(&self.app, &self.h, |s| s.rate_limited += 1);
             return;
         }
         match self.app.ingest(to_notification(&m, &peer.to_string(), t)).await {

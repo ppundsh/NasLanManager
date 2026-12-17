@@ -12,7 +12,7 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 /// `\\.\pipe\NasLanManager`, or `\\.\pipe\NasLanManager-dev` for the console (development) mode.
 pub fn pipe_name(dev: bool) -> String {
@@ -180,7 +180,7 @@ pub fn process_started(pid: u32) -> Option<u64> {
         let (mut c, mut e, mut k, mut u) = (z, z, z, z);
         let ok = GetProcessTimes(process, &mut c, &mut e, &mut k, &mut u);
         CloseHandle(process);
-        (ok != 0).then(|| (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
+        (ok != 0).then_some((c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
     }
 }
 
@@ -233,7 +233,10 @@ pub fn server_is_local_system(client: &NamedPipeClient) -> bool {
 /// read by impersonating the client, which needs at least one message read first. Clients
 /// connect with SECURITY_IDENTIFICATION, so the service can query but never act as them
 /// (docs/security-review.zh-TW.md L7). Any failure counts as "not elevated".
-pub fn client_token_elevated(pipe: HANDLE) -> bool {
+///
+/// # Safety
+/// `pipe` must be the server end of a connected named pipe that stays open for the call.
+pub unsafe fn client_token_elevated(pipe: HANDLE) -> bool {
     use windows_sys::Win32::Security::RevertToSelf;
     use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
@@ -250,40 +253,6 @@ pub fn client_token_elevated(pipe: HANDLE) -> bool {
             // Never keep running as the client.
             std::process::abort();
         }
-        if opened == 0 {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut len = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            &mut elevation as *mut TOKEN_ELEVATION as *mut c_void,
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        );
-        CloseHandle(token);
-        ok != 0 && elevation.TokenIsElevated != 0
-    }
-}
-
-/// Whether the process on the other end of `server` runs elevated (administrator token).
-/// Any failure counts as "not elevated".
-pub fn client_is_elevated(server: &NamedPipeServer) -> bool {
-    let pipe = server.as_raw_handle() as HANDLE;
-    let mut pid = 0u32;
-    // SAFETY: plain Win32 calls on handles we own; every opened handle is closed.
-    unsafe {
-        if GetNamedPipeClientProcessId(pipe, &mut pid) == 0 {
-            return false;
-        }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return false;
-        }
-        let mut token: HANDLE = std::ptr::null_mut();
-        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
-        CloseHandle(process);
         if opened == 0 {
             return false;
         }

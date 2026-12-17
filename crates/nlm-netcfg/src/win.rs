@@ -407,7 +407,8 @@ fn process_name(pid: u32) -> Option<String> {
     }
 }
 
-fn udp_owners(port: u16) -> Result<Vec<PortOwner>, String> {
+/// Programs bound to UDP `port` (any local address).
+pub fn udp_owners(port: u16) -> Result<Vec<PortOwner>, String> {
     let mut size = 0u32;
     let mut buf: Vec<u64> = Vec::new();
     for _ in 0..4 {
