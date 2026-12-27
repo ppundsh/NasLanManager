@@ -127,6 +127,7 @@ mod tests {
             severity: sev,
             title: title.into(),
             body: "line1\nline2\u{1}".into(),
+            body_cut: false,
             tags: vec![],
             folder: Folder::Inbox,
             read: false,

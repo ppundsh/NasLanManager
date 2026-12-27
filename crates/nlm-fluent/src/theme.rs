@@ -221,6 +221,25 @@ impl Theme {
         (sh((b >> 16) & 0xFF) << 16) | (sh((b >> 8) & 0xFF) << 8) | sh(b & 0xFF)
     }
 
+    /// The shutdown countdown's seconds on a whole second (design §3.4); half-way to the next
+    /// one they are `status_err`.
+    pub fn countdown_hot(&self) -> Rgb {
+        if self.dark {
+            0xFF3B3B
+        } else {
+            0xFF1A1A
+        }
+    }
+
+    /// The strip that holds a window's or dialog's buttons.
+    pub fn footer_bg(&self) -> Rgb {
+        if self.dark {
+            0x181818
+        } else {
+            0xECECEC
+        }
+    }
+
     /// Global press mask (§5.3): colour and alpha laid over a pressed control.
     pub fn pressed_overlay(&self) -> (Rgb, f32) {
         if self.dark {
@@ -280,6 +299,17 @@ mod tests {
         assert_eq!(Theme::new(true, sat).accent_hover(), 0x2222FF);
         assert_eq!(Theme::new(true, a).pressed_overlay(), (0x000000, 46.0 / 255.0));
         assert_eq!(Theme::new(false, a).pressed_overlay(), (0xFFFFFF, 80.0 / 255.0));
+    }
+
+    /// The shutdown countdown (design §3.4): the bright red of a whole second, and the
+    /// footer strip of the alert window.
+    #[test]
+    fn countdown_tokens() {
+        let a = Accent::default();
+        assert_eq!(Theme::new(false, a).countdown_hot(), 0xFF1A1A);
+        assert_eq!(Theme::new(true, a).countdown_hot(), 0xFF3B3B);
+        assert_eq!(Theme::new(false, a).footer_bg(), 0xECECEC);
+        assert_eq!(Theme::new(true, a).footer_bg(), 0x181818);
     }
 
     #[test]

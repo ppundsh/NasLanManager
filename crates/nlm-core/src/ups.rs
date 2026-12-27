@@ -1,7 +1,9 @@
 //! UPS monitoring through NUT (M6): configuration, the state the service reports, history
 //! samples and statistics. The NUT protocol and the decision logic live in `nlm-nut`.
 
+use crate::notification::{sanitize, truncate_chars};
 use serde::{Deserialize, Serialize};
+use std::ops::RangeInclusive;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +31,10 @@ pub struct ShutdownPolicy {
     /// counts only on battery, so a hijacked NAS cannot shut this PC down on its own (side
     /// effect: a shutdown the NAS orders on line power, e.g. before maintenance, is ignored).
     pub trust_fsd: bool,
+    /// Also start the countdown when the connection to the NUT server is lost for a minute
+    /// during a power failure (the NAS that runs it usually shuts down first). Known cost: a
+    /// network-only failure during an outage shuts the PC down too.
+    pub on_link_loss: bool,
 }
 
 impl Default for ShutdownPolicy {
@@ -40,7 +46,86 @@ impl Default for ShutdownPolicy {
             action: StopAction::Shutdown,
             delay_secs: 60,
             trust_fsd: false,
+            on_link_loss: true,
         }
+    }
+}
+
+/// A number of [`ShutdownPolicy`] with limits (design §3.7). 0 or a huge value would switch the
+/// automatic shutdown off without saying so, shut down as soon as the power fails, or leave no
+/// time to cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownNumber {
+    BatteryPercent,
+    RuntimeSecs,
+    DelaySecs,
+}
+
+impl ShutdownNumber {
+    pub const ALL: [Self; 3] = [Self::BatteryPercent, Self::RuntimeSecs, Self::DelaySecs];
+
+    /// The values that are allowed.
+    pub const fn range(self) -> RangeInclusive<u32> {
+        match self {
+            Self::BatteryPercent => 1..=100,
+            Self::RuntimeSecs => 30..=7200,
+            Self::DelaySecs => 10..=3600,
+        }
+    }
+
+    /// Where the policy keeps it.
+    pub fn of(self, p: &mut ShutdownPolicy) -> &mut u32 {
+        match self {
+            Self::BatteryPercent => &mut p.battery_percent,
+            Self::RuntimeSecs => &mut p.runtime_secs,
+            Self::DelaySecs => &mut p.delay_secs,
+        }
+    }
+
+    fn issue(self) -> &'static str {
+        match self {
+            Self::BatteryPercent => "UPS: battery threshold must be 1–100 %",
+            Self::RuntimeSecs => "UPS: runtime threshold must be 30–7200 seconds",
+            Self::DelaySecs => "UPS: countdown must be 10–3600 seconds",
+        }
+    }
+}
+
+/// A number changed by [`ShutdownPolicy::adjust`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Adjusted {
+    pub number: ShutdownNumber,
+    pub from: u32,
+    pub to: u32,
+}
+
+impl ShutdownPolicy {
+    /// The first number outside its limits, whether or not the automatic shutdown is on.
+    pub fn out_of_range(mut self) -> Option<ShutdownNumber> {
+        ShutdownNumber::ALL
+            .into_iter()
+            .find(|n| !n.range().contains(n.of(&mut self)))
+    }
+
+    /// Moves every number outside its limits to the nearest one, whether or not the automatic
+    /// shutdown is on, and says which: for settings stored before there were limits.
+    pub fn adjust(&mut self) -> Vec<Adjusted> {
+        let mut out = Vec::new();
+        for number in ShutdownNumber::ALL {
+            let (min, max) = number.range().into_inner();
+            let value = number.of(self);
+            let (from, to) = (*value, (*value).clamp(min, max));
+            if from != to {
+                *value = to;
+                out.push(Adjusted { number, from, to });
+            }
+        }
+        out
+    }
+
+    /// The numbers matter, and are checked, only while the automatic shutdown is on.
+    pub fn issue(&self) -> Option<&'static str> {
+        self.enabled.then(|| self.out_of_range())?.map(ShutdownNumber::issue)
     }
 }
 
@@ -103,8 +188,7 @@ impl SelfTestSchedule {
         if !self.enabled || self.issue().is_some() {
             return false;
         }
-        let local = now + offset;
-        let slot = local.div_euclid(86_400) * 86_400 + self.at_minute as i64 * 60 - offset;
+        let slot = self.slot(now, offset);
         if now < slot || now - slot >= SELF_TEST_GRACE_SECS {
             return false;
         }
@@ -114,6 +198,97 @@ impl SelfTestSchedule {
             // A day's slack so the time of day does not drift.
             Some(l) => slot - l >= self.every_days as i64 * 86_400 - 3600,
         }
+    }
+
+    /// The scheduled time (unix seconds) on the local day of `now`.
+    fn slot(&self, now: i64, offset: i64) -> i64 {
+        (now + offset).div_euclid(86_400) * 86_400 + self.at_minute as i64 * 60 - offset
+    }
+}
+
+/// A scheduled test does not start while the UPS reports a charge under this (percent):
+/// right after an outage it would run the battery down again and may start a shutdown.
+pub const SELF_TEST_MIN_CHARGE: f64 = 90.0;
+
+/// Whether the reading has a charge: any number counts, 0 and less too.
+pub fn charge_reported(charge: Option<f64>) -> bool {
+    charge.is_some_and(f64::is_finite)
+}
+
+/// Whether the charge lets a scheduled test start. No figure, or one that is not a number,
+/// is no report and does not hold it back; whether to wait for one, [`SelfTestGate`] decides.
+pub fn self_test_charge_ok(charge: Option<f64>) -> bool {
+    charge
+        .filter(|c| c.is_finite())
+        .is_none_or(|c| c >= SELF_TEST_MIN_CHARGE)
+}
+
+/// What to do about the scheduled self-test now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfTestStep {
+    /// Nothing is due.
+    Idle,
+    /// Send the command.
+    Start,
+    /// Due, and held back until the battery is charged.
+    Wait,
+    /// Held back for the whole make-up time: not run, and said once.
+    GaveUp,
+}
+
+/// Holds a due scheduled test back while the charge is low ([`SELF_TEST_MIN_CHARGE`]), for
+/// [`SELF_TEST_GRACE_SECS`] after its time at most. Once held back, or for a UPS that is
+/// known to report its charge, it starts only with a reported charge at the threshold. Asked
+/// only while a test may start otherwise (on mains, no countdown, no test running).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelfTestGate {
+    /// The scheduled time that is held back, and the schedule it belongs to.
+    waiting: Option<(i64, SelfTestSchedule)>,
+}
+
+impl SelfTestGate {
+    /// `last`, `now`, `offset` as for [`SelfTestSchedule::due`]; `charge` in percent;
+    /// `reported`: this UPS reported a charge before ([`charge_reported`]). After `Start` the
+    /// caller stores `now` as the last start.
+    pub fn step(
+        &mut self,
+        sched: &SelfTestSchedule,
+        last: Option<i64>,
+        now: i64,
+        offset: i64,
+        charge: Option<f64>,
+        reported: bool,
+    ) -> SelfTestStep {
+        if !sched.enabled || sched.issue().is_some() {
+            self.waiting = None;
+            return SelfTestStep::Idle;
+        }
+        let held = match self.waiting {
+            // Another schedule, or the clock was set back: that one is not owed.
+            Some((at, of)) if of != *sched || now < at => false,
+            Some((at, _)) if now - at >= SELF_TEST_GRACE_SECS => {
+                self.waiting = None;
+                return SelfTestStep::GaveUp;
+            }
+            Some(_) => true,
+            None => false,
+        };
+        // Held back, it stays due for the whole make-up time, the first one as well.
+        if !held && !sched.due(last, now, offset) {
+            self.waiting = None;
+            return SelfTestStep::Idle;
+        }
+        // A reading without a figure (the driver restarts) says nothing about a battery that
+        // may be low: only a UPS that never reports one is tested without.
+        let unknown = !charge_reported(charge) && (held || reported);
+        if !unknown && self_test_charge_ok(charge) {
+            self.waiting = None;
+            return SelfTestStep::Start;
+        }
+        if !held {
+            self.waiting = Some((sched.slot(now, offset), *sched));
+        }
+        SelfTestStep::Wait
     }
 }
 
@@ -150,6 +325,13 @@ impl Default for UpsConfig {
 
 impl UpsConfig {
     pub fn issue(&self) -> Option<&'static str> {
+        self.connection_issue()
+            .or(self.shutdown.issue())
+            .or(self.self_test.issue().filter(|_| self.enabled))
+    }
+
+    /// The server, the UPS name and the poll interval; checked while monitoring is on.
+    pub fn connection_issue(&self) -> Option<&'static str> {
         if !self.enabled {
             return None;
         }
@@ -166,12 +348,8 @@ impl UpsConfig {
             Some("UPS: invalid UPS name")
         } else if !(1..=60).contains(&self.poll_secs) {
             Some("UPS: poll interval must be 1–60 seconds")
-        } else if self.shutdown.battery_percent > 100 {
-            Some("UPS: battery threshold must be 0–100 %")
-        } else if self.shutdown.delay_secs > 3600 {
-            Some("UPS: countdown must be at most 3600 seconds")
         } else {
-            self.self_test.issue()
+            None
         }
     }
 }
@@ -418,10 +596,27 @@ pub enum UpsLink {
     Failed(String),
 }
 
+/// Why a shutdown countdown runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CountdownReason {
+    /// Low battery or runtime, or a forced shutdown.
+    #[default]
+    LowBattery,
+    /// The connection to the UPS was lost during a power failure.
+    LinkLost,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Countdown {
     pub action: StopAction,
+    /// Rounded up.
     pub remaining_secs: u64,
+    #[serde(default)]
+    pub reason: CountdownReason,
+    /// The same remaining time in milliseconds, at the moment the message was made.
+    #[serde(default)]
+    pub remaining_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -454,6 +649,8 @@ pub struct UpsStatus {
 }
 
 pub const UPS_LOG_MAX: usize = 200;
+/// The longest entry, in characters.
+pub const UPS_LOG_TEXT_MAX: usize = 2000;
 
 /// The UPS self-test as this program saw it. NUT shows `ups.test.result` only for a while
 /// after a test ("Done and passed"), then "No test initiated" again, so the last result and
@@ -496,7 +693,8 @@ impl UpsStatus {
         self.events.push(UpsLogEntry {
             ts,
             level: level.into(),
-            text: text.into(),
+            // Parts of it are the server's words, and all of them travel in one frame.
+            text: truncate_chars(&sanitize(&text.into(), false), UPS_LOG_TEXT_MAX),
         });
         let n = self.events.len();
         if n > UPS_LOG_MAX {
@@ -563,8 +761,13 @@ impl UpsStatus {
         }
         if let Some(c) = &self.countdown {
             o.push_str(&format!(
-                "COUNTDOWN {:?} in {} s (nlm-cli ups cancel)\n",
-                c.action, c.remaining_secs
+                "COUNTDOWN {:?} in {} s, {} (nlm-cli ups cancel)\n",
+                c.action,
+                c.remaining_secs,
+                match c.reason {
+                    CountdownReason::LowBattery => "battery low",
+                    CountdownReason::LinkLost => "UPS connection lost during a power failure",
+                }
             ));
         }
         if self.cancelled {
@@ -766,7 +969,59 @@ fn discharges(samples: &[UpsSample]) -> Vec<(i64, f64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{outages, RuntimeCalibration, UpsSample};
+    use super::{outages, Countdown, CountdownReason, RuntimeCalibration, ShutdownPolicy, StopAction, UpsSample};
+    use super::{UpsConfig, UpsStatus};
+
+    /// A configuration saved before `on_link_loss` existed has it on; a saved "off" stays.
+    #[test]
+    fn link_loss_is_on_in_older_configurations() {
+        assert!(ShutdownPolicy::default().on_link_loss);
+        let old = r#"{"enabled":true,"host":"nas","shutdown":{"enabled":true,"delay_secs":15,"trust_fsd":true}}"#;
+        let c: UpsConfig = serde_json::from_str(old).unwrap();
+        assert!(c.shutdown.on_link_loss && c.shutdown.trust_fsd);
+        assert_eq!(c.shutdown.delay_secs, 15);
+        let off: ShutdownPolicy = serde_json::from_str(r#"{"on_link_loss":false}"#).unwrap();
+        assert!(!off.on_link_loss);
+        let again: ShutdownPolicy = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert_eq!(again, off);
+    }
+
+    /// Messages of a service without `reason` / `remaining_ms` can be read.
+    #[test]
+    fn older_countdown_messages_can_be_read() {
+        let c: Countdown = serde_json::from_str(r#"{"action":"hibernate","remaining_secs":12}"#).unwrap();
+        assert_eq!(
+            (c.action, c.remaining_secs, c.reason, c.remaining_ms),
+            (StopAction::Hibernate, 12, CountdownReason::LowBattery, 0)
+        );
+        let new = Countdown {
+            reason: CountdownReason::LinkLost,
+            remaining_ms: 11_500,
+            ..c
+        };
+        let j = serde_json::to_string(&new).unwrap();
+        assert!(j.contains(r#""reason":"link_lost""#), "{j}");
+        assert_eq!(serde_json::from_str::<Countdown>(&j).unwrap(), new);
+    }
+
+    /// `nlm-cli ups` says why the countdown runs.
+    #[test]
+    fn the_status_text_names_the_reason() {
+        let text = |reason| {
+            UpsStatus {
+                countdown: Some(Countdown {
+                    action: StopAction::Shutdown,
+                    remaining_secs: 9,
+                    reason,
+                    remaining_ms: 8_200,
+                }),
+                ..Default::default()
+            }
+            .render(0)
+        };
+        assert!(text(CountdownReason::LowBattery).contains("in 9 s, battery low"));
+        assert!(text(CountdownReason::LinkLost).contains("in 9 s, UPS connection lost"));
+    }
 
     fn smp(ts: i64, status: &str, load: f64, charge: f64) -> UpsSample {
         UpsSample {
@@ -984,6 +1239,233 @@ mod tests {
         );
     }
 
+    fn weekly() -> (super::SelfTestSchedule, i64, i64) {
+        let s = super::SelfTestSchedule {
+            enabled: true,
+            every_days: 7,
+            at_minute: 3 * 60,
+            deep: false,
+        };
+        // 03:00 at UTC+8 after a UTC midnight, a week after the last test.
+        (s, 1_795_305_600 + 19 * 3600, 8 * 3600)
+    }
+
+    /// A reported charge under 90% holds a scheduled test back; no usable figure does not.
+    #[test]
+    fn self_test_charge_threshold() {
+        use super::self_test_charge_ok as ok;
+        assert_eq!(super::SELF_TEST_MIN_CHARGE, 90.0);
+        for low in [89.0, 89.9, 89.999, 0.0, -1.0, -1e300, f64::MIN] {
+            assert!(!ok(Some(low)), "{low}");
+        }
+        for enough in [90.0, 90.1, 100.0, 150.0, 1e300] {
+            assert!(ok(Some(enough)), "{enough}");
+        }
+        // Not a report: as before the check existed.
+        for none in [None, Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
+            assert!(ok(none), "{none:?}");
+        }
+    }
+
+    #[test]
+    fn a_due_self_test_waits_for_the_charge() {
+        use super::SelfTestStep::*;
+        let (s, slot, off) = weekly();
+        let last = Some(slot - 7 * 86_400);
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, last, slot - 60, off, Some(50.0), false), Idle, "not due yet");
+        assert_eq!(g.step(&s, last, slot + 60, off, Some(89.0), false), Wait);
+        assert_eq!(g.step(&s, last, slot + 120, off, Some(89.9), false), Wait);
+        // Charging: it starts with the first reading at the threshold.
+        assert_eq!(g.step(&s, last, slot + 3 * 3600, off, Some(90.0), false), Start);
+        // Started: the caller stores the time, and it is not due again.
+        let last = Some(slot + 3 * 3600);
+        assert_eq!(g.step(&s, last, slot + 3 * 3600 + 2, off, Some(40.0), false), Idle);
+
+        let mut g = super::SelfTestGate::default();
+        let last = Some(slot - 7 * 86_400);
+        assert_eq!(
+            g.step(&s, last, slot + 60, off, Some(90.0), false),
+            Start,
+            "enough at once"
+        );
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(
+            g.step(&s, last, slot + 60, off, None, false),
+            Start,
+            "no charge reported"
+        );
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, last, slot + 60, off, Some(f64::NAN), false), Start);
+    }
+
+    /// A reading without a charge (the driver restarts) does not release a test that is
+    /// held back: it waits for a figure at the threshold, or is given up.
+    #[test]
+    fn a_held_self_test_is_not_released_without_a_charge() {
+        use super::SelfTestStep::*;
+        let (s, slot, off) = weekly();
+        let last = Some(slot - 7 * 86_400);
+        let grace = super::SELF_TEST_GRACE_SECS;
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, last, slot + 60, off, Some(50.0), false), Wait);
+        for none in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(g.step(&s, last, slot + 90, off, none, false), Wait, "{none:?}");
+        }
+        assert_eq!(g.step(&s, last, slot + 120, off, Some(60.0), false), Wait);
+        assert_eq!(g.step(&s, last, slot + 150, off, None, false), Wait);
+        assert_eq!(g.step(&s, last, slot + 3600, off, Some(90.0), false), Start);
+        // No figure for the rest of the make-up time: given up, once.
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, last, slot + 60, off, Some(50.0), false), Wait);
+        assert_eq!(g.step(&s, last, slot + 3600, off, None, false), Wait);
+        assert_eq!(g.step(&s, last, slot + grace - 1, off, None, false), Wait);
+        assert_eq!(g.step(&s, last, slot + grace, off, None, false), GaveUp);
+        assert_eq!(g.step(&s, last, slot + grace + 1, off, None, false), Idle);
+    }
+
+    /// The UPS reported a charge before: a reading without one (the service has just started,
+    /// the driver restarts) does not start a due test. One that never did is tested.
+    #[test]
+    fn a_ups_known_to_report_its_charge_is_waited_for() {
+        use super::SelfTestStep::*;
+        let (s, slot, off) = weekly();
+        let grace = super::SELF_TEST_GRACE_SECS;
+        for last in [Some(slot - 7 * 86_400), None] {
+            for none in [None, Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
+                let mut g = super::SelfTestGate::default();
+                assert_eq!(g.step(&s, last, slot + 60, off, none, false), Start, "{none:?}");
+                let mut g = super::SelfTestGate::default();
+                assert_eq!(g.step(&s, last, slot - 1, off, none, true), Idle, "not due yet");
+                assert_eq!(g.step(&s, last, slot + 60, off, none, true), Wait, "{none:?}");
+                assert_eq!(g.step(&s, last, slot + 90, off, Some(89.9), true), Wait);
+                assert_eq!(g.step(&s, last, slot + 3 * 3600, off, none, true), Wait);
+                assert_eq!(g.step(&s, last, slot + grace - 1, off, Some(90.0), true), Start);
+                // Without a figure until the end: given up, once.
+                let mut g = super::SelfTestGate::default();
+                assert_eq!(g.step(&s, last, slot + 60, off, none, true), Wait);
+                assert_eq!(g.step(&s, last, slot + grace - 1, off, none, true), Wait);
+                assert_eq!(g.step(&s, last, slot + grace, off, none, true), GaveUp);
+                assert_eq!(g.step(&s, last, slot + grace + 1, off, none, true), Idle);
+            }
+        }
+        // A figure decides alone, whatever was known before.
+        let last = Some(slot - 7 * 86_400);
+        for (charge, step) in [(90.0, Start), (89.9, Wait), (0.0, Wait), (-1.0, Wait)] {
+            for known in [false, true] {
+                let mut g = super::SelfTestGate::default();
+                assert_eq!(g.step(&s, last, slot + 60, off, Some(charge), known), step, "{charge}");
+            }
+        }
+        // The first test of a schedule is still due for an hour only.
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, None, slot + 2 * 3600, off, None, true), Idle);
+        // Another schedule, or none: the held one is dropped.
+        for other in [
+            super::SelfTestSchedule { at_minute: 900, ..s },
+            super::SelfTestSchedule { enabled: false, ..s },
+        ] {
+            let mut g = super::SelfTestGate::default();
+            assert_eq!(g.step(&s, last, slot + 60, off, None, true), Wait);
+            assert_eq!(g.step(&other, last, slot + grace, off, None, true), Idle);
+        }
+    }
+
+    #[test]
+    fn what_counts_as_a_reported_charge() {
+        for yes in [0.0, -1.0, 55.5, 100.0, f64::MAX] {
+            assert!(super::charge_reported(Some(yes)), "{yes}");
+        }
+        for no in [None, Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
+            assert!(!super::charge_reported(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn a_self_test_held_back_too_long_is_given_up_once() {
+        use super::SelfTestStep::*;
+        let (s, slot, off) = weekly();
+        let last = Some(slot - 7 * 86_400);
+        let grace = super::SELF_TEST_GRACE_SECS;
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, last, slot + 60, off, Some(30.0), false), Wait);
+        assert_eq!(g.step(&s, last, slot + grace - 1, off, Some(89.0), false), Wait);
+        assert_eq!(g.step(&s, last, slot + grace, off, Some(89.0), false), GaveUp);
+        // Once, and not started late either, whatever the charge.
+        for (dt, charge) in [(1, 89.0), (2, 100.0), (3600, 100.0), (12 * 3600, 20.0)] {
+            assert_eq!(
+                g.step(&s, last, slot + grace + dt, off, Some(charge), false),
+                Idle,
+                "{dt}"
+            );
+        }
+        // The next scheduled time: again, and once more at most.
+        let next = slot + 86_400;
+        assert_eq!(g.step(&s, last, next + 60, off, Some(95.0), false), Start);
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, last, slot + 60, off, Some(30.0), false), Wait);
+        assert_eq!(g.step(&s, last, next + 60, off, Some(30.0), false), GaveUp);
+        assert_eq!(g.step(&s, last, next + 61, off, Some(30.0), false), Wait);
+        assert_eq!(g.step(&s, last, next + grace + 5, off, Some(30.0), false), GaveUp);
+        assert_eq!(g.step(&s, last, next + grace + 6, off, Some(30.0), false), Idle);
+        // Enough charge in time: nothing was given up.
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(
+            g.step(&s, last, slot + grace + 60, off, Some(100.0), false),
+            Idle,
+            "missed, not held"
+        );
+    }
+
+    /// The first test of a schedule is due for an hour only; held back for the charge, it
+    /// keeps the whole make-up time.
+    #[test]
+    fn a_first_self_test_held_back_keeps_its_time() {
+        use super::SelfTestStep::*;
+        let (s, slot, off) = weekly();
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, None, slot + 60, off, Some(60.0), false), Wait);
+        assert_eq!(g.step(&s, None, slot + 2 * 3600, off, Some(60.0), false), Wait);
+        assert_eq!(g.step(&s, None, slot + 2 * 3600 + 1, off, Some(91.0), false), Start);
+        // Turned on later in the day with a low charge: still the next time.
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, None, slot + 2 * 3600, off, Some(60.0), false), Idle);
+    }
+
+    #[test]
+    fn a_changed_schedule_drops_the_held_test() {
+        use super::SelfTestStep::*;
+        let (s, slot, off) = weekly();
+        let last = Some(slot - 7 * 86_400);
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, last, slot + 60, off, Some(30.0), false), Wait);
+        let later = super::SelfTestSchedule {
+            at_minute: 15 * 60,
+            ..s
+        };
+        assert_eq!(g.step(&later, last, slot + 3600, off, Some(100.0), false), Idle);
+        assert_eq!(
+            g.step(&later, last, slot + 12 * 3600 + 60, off, Some(100.0), false),
+            Start
+        );
+        // Turned off while held: nothing is reported.
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, last, slot + 60, off, Some(30.0), false), Wait);
+        let off_now = super::SelfTestSchedule { enabled: false, ..s };
+        assert_eq!(g.step(&off_now, last, slot + 7 * 3600, off, Some(30.0), false), Idle);
+        assert_eq!(g.step(&s, last, slot + 8 * 3600, off, Some(30.0), false), Idle);
+        // The clock was set back: nothing either, and no panic at the extremes.
+        let mut g = super::SelfTestGate::default();
+        assert_eq!(g.step(&s, last, slot + 60, off, Some(30.0), false), Wait);
+        assert_eq!(g.step(&s, last, slot - 3600, off, Some(30.0), false), Idle);
+        for now in [i64::MIN / 4, 0, i64::MAX / 4] {
+            let mut g = super::SelfTestGate::default();
+            let _ = g.step(&s, last, slot + 60, off, Some(30.0), false);
+            let _ = g.step(&s, last, now, off, Some(30.0), false);
+            let _ = g.step(&s, Some(now), now, off, Some(f64::NAN), false);
+        }
+    }
+
     #[test]
     fn identity_prefers_the_serial() {
         let v = |pairs: &[(&str, &str)]| {
@@ -1081,5 +1563,93 @@ mod tests {
         assert_eq!(c.issue(), None);
         c.ups_name = "ups; LIST".into();
         assert!(c.issue().is_some());
+    }
+
+    /// Design §3.7: the limits themselves are allowed, one beyond is not.
+    #[test]
+    fn shutdown_numbers_have_limits() {
+        let limits = [
+            (ShutdownNumber::BatteryPercent, 1, 100),
+            (ShutdownNumber::RuntimeSecs, 30, 7200),
+            (ShutdownNumber::DelaySecs, 10, 3600),
+        ];
+        assert_eq!(limits.map(|l| l.0), ShutdownNumber::ALL);
+        for (n, min, max) in limits {
+            assert_eq!(n.range(), min..=max);
+            // Also with monitoring off: the switch of the automatic shutdown decides.
+            for monitoring in [true, false] {
+                let with = |value: u32, on: bool| {
+                    let mut c = UpsConfig {
+                        enabled: monitoring,
+                        host: "nas".into(),
+                        ..Default::default()
+                    };
+                    c.shutdown.enabled = on;
+                    *n.of(&mut c.shutdown) = value;
+                    c
+                };
+                for good in [min, min + 1, max - 1, max] {
+                    assert_eq!(with(good, true).issue(), None, "{n:?} {good}");
+                }
+                for bad in [0, min - 1, max + 1, u32::MAX] {
+                    let c = with(bad, true);
+                    let e = c.issue().unwrap_or_else(|| panic!("{n:?} {bad} accepted"));
+                    // The text names the limits in use.
+                    assert!(e.contains(&min.to_string()) && e.contains(&max.to_string()), "{e}");
+                    assert_eq!(c.shutdown.out_of_range(), Some(n));
+                    assert_eq!(with(bad, false).issue(), None, "{n:?} {bad}: not used while off");
+                }
+            }
+        }
+        assert_eq!(ShutdownPolicy::default().out_of_range(), None);
+    }
+
+    /// Only what is outside the limits changes, to the nearest limit, on or off.
+    #[test]
+    fn shutdown_numbers_are_moved_to_the_limits() {
+        for on in [true, false] {
+            let stored = ShutdownPolicy {
+                enabled: on,
+                battery_percent: 0,
+                runtime_secs: u32::MAX,
+                action: StopAction::Hibernate,
+                delay_secs: 45,
+                trust_fsd: true,
+                on_link_loss: false,
+            };
+            let mut p = stored;
+            assert_eq!(
+                p.adjust(),
+                [
+                    Adjusted {
+                        number: ShutdownNumber::BatteryPercent,
+                        from: 0,
+                        to: 1
+                    },
+                    Adjusted {
+                        number: ShutdownNumber::RuntimeSecs,
+                        from: u32::MAX,
+                        to: 7200
+                    },
+                ]
+            );
+            let expected = ShutdownPolicy {
+                battery_percent: 1,
+                runtime_secs: 7200,
+                ..stored
+            };
+            assert_eq!(p, expected);
+            assert_eq!(p.adjust(), []);
+            assert_eq!(p, expected);
+        }
+        for n in ShutdownNumber::ALL {
+            let (min, max) = n.range().into_inner();
+            for (from, to) in [(min - 1, min), (min, min), (max, max), (max + 1, max)] {
+                let mut p = ShutdownPolicy::default();
+                *n.of(&mut p) = from;
+                assert_eq!(p.adjust().len(), usize::from(from != to));
+                assert_eq!(*n.of(&mut p), to);
+            }
+        }
     }
 }

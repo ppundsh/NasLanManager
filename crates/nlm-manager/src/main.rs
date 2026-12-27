@@ -15,6 +15,8 @@ mod about;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod bridge;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod countdown;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod form;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod forward;
@@ -49,6 +51,8 @@ mod ups;
 #[cfg(windows)]
 mod center;
 #[cfg(windows)]
+mod handoff;
+#[cfg(windows)]
 mod jumpwin;
 #[cfg(windows)]
 mod link;
@@ -62,6 +66,12 @@ fn main() {
     nlm_fluent::win::attach_parent_console();
     let args: Vec<String> = std::env::args().collect();
     let has = |a: &str| args.iter().any(|x| x == a);
+    // The countdown reminder with made-up data (debug builds only): no service, no commands.
+    #[cfg(debug_assertions)]
+    if has("--preview-countdown") {
+        countdown::host::preview(&args);
+        return;
+    }
     let dev = has("--dev");
     install_panic_log(dev);
     prefs::init(dev);
@@ -82,6 +92,10 @@ fn main() {
     nlm_fluent::frame::set_cjk_ui(tray::lang().cjk());
     toast::register_app_id();
     link::start(dev);
+    // In the background, and whatever happens to it: start-up does not depend on it.
+    let _ = std::thread::Builder::new()
+        .name("clean-up".into())
+        .spawn(move || handoff::clean_up(dev));
     tray::run();
 }
 

@@ -612,34 +612,48 @@ impl ControlCenter {
         match ev {
             UiEvent::Overview(_) => {}
             UiEvent::Inbox(items) => self.inbox.set_data(items),
+            UiEvent::InboxOpened(n) => self.inbox.opened(*n),
+            UiEvent::InboxAnswered(c, r) => self.inbox.answered(&c, r),
             UiEvent::Network(_) | UiEvent::Dhcp(_) => self.net.apply(ev),
-            // Either page may have asked; each one knows whether it is waiting.
-            UiEvent::NetworkApplied(r) => {
-                self.net.apply(UiEvent::NetworkApplied(r.clone()));
-                self.fwd.apply(UiEvent::NetworkApplied(r.clone()));
-                self.ups.apply(UiEvent::NetworkApplied(r.clone()));
-                self.nas.apply(UiEvent::NetworkApplied(r.clone()));
-                self.about.apply(UiEvent::NetworkApplied(r.clone()));
-                self.nas_set.apply(UiEvent::NetworkApplied(r.clone()));
-                self.guard.apply(UiEvent::NetworkApplied(r.clone()));
-                self.ups_set.apply(UiEvent::NetworkApplied(r.clone()));
-                self.recv.apply(UiEvent::NetworkApplied(r));
+            // The answer to a save names the page that asked ([`crate::bridge::Origin`]);
+            // every page gets it and only that one takes it.
+            UiEvent::NetworkApplied(o, r) => {
+                self.net.apply(UiEvent::NetworkApplied(o, r.clone()));
+                self.fwd.apply(UiEvent::NetworkApplied(o, r.clone()));
+                self.ups.apply(UiEvent::NetworkApplied(o, r.clone()));
+                self.nas.apply(UiEvent::NetworkApplied(o, r.clone()));
+                self.about.apply(UiEvent::NetworkApplied(o, r.clone()));
+                self.nas_set.apply(UiEvent::NetworkApplied(o, r.clone()));
+                self.guard.apply(UiEvent::NetworkApplied(o, r.clone()));
+                self.ups_set.apply(UiEvent::NetworkApplied(o, r.clone()));
+                self.recv.apply(UiEvent::NetworkApplied(o, r));
             }
-            UiEvent::Error(e) => {
-                self.net.apply(UiEvent::Error(e.clone()));
-                self.fwd.apply(UiEvent::Error(e.clone()));
-                self.ups.apply(UiEvent::Error(e.clone()));
-                self.nas.apply(UiEvent::Error(e.clone()));
-                self.about.apply(UiEvent::Error(e.clone()));
-                self.nas_set.apply(UiEvent::Error(e.clone()));
-                self.guard.apply(UiEvent::Error(e.clone()));
-                self.ups_set.apply(UiEvent::Error(e.clone()));
-                self.recv.apply(UiEvent::Error(e));
+            // The answer to an operation, likewise.
+            UiEvent::Operated(..) => {
+                self.fwd.apply(ev.clone());
+                self.ups_set.apply(ev.clone());
+                self.ups.apply(ev.clone());
+                self.nas_set.apply(ev.clone());
+                self.nas.apply(ev);
+            }
+            // An error names the kind of request that failed ([`crate::bridge::Asked`]);
+            // every page gets it and takes only the kinds it sends.
+            UiEvent::Error(a, e) => {
+                self.net.apply(UiEvent::Error(a, e.clone()));
+                self.fwd.apply(UiEvent::Error(a, e.clone()));
+                self.ups.apply(UiEvent::Error(a, e.clone()));
+                self.nas.apply(UiEvent::Error(a, e.clone()));
+                self.about.apply(UiEvent::Error(a, e.clone()));
+                self.nas_set.apply(UiEvent::Error(a, e.clone()));
+                self.guard.apply(UiEvent::Error(a, e.clone()));
+                self.ups_set.apply(UiEvent::Error(a, e.clone()));
+                self.recv.apply(UiEvent::Error(a, e));
             }
             UiEvent::Forward(_) | UiEvent::ForwardStatus(_) | UiEvent::ChannelTested(..) => self.fwd.apply(ev),
             UiEvent::Ups(_)
             | UiEvent::UpsStatus(_)
             | UiEvent::UpsHistory(..)
+            | UiEvent::UpsHistoryFailed(_)
             | UiEvent::UpsRecent(_)
             | UiEvent::UpsTested(_)
             | UiEvent::UpsScanned(_)
@@ -1102,7 +1116,8 @@ impl ControlCenter {
         self.ups.unzoom()
     }
 
-    /// Buttons act on release, and only when released over the pressed target (doc §9).
+    /// Buttons act on release, and only when released over the pressed target (doc §9). A
+    /// drag added here also needs its cancel in [`Self::capture_lost`].
     pub fn mouse_up(&mut self, x: i32, y: i32, cx: &Cx) -> bool {
         self.inbox.release();
         self.net.page_release();
@@ -1334,6 +1349,28 @@ impl ControlCenter {
     pub fn mouse_leave(&mut self) -> bool {
         self.pressed = None;
         self.hover.take().is_some()
+    }
+
+    /// The pointer was taken away while the button was held (another window or the system
+    /// has the mouse now): the press and every drag end here and nothing is carried out.
+    /// What was scrolled or selected so far stays; menus, dialogs, the focus and the page are
+    /// left alone. Covers the same pages as [`Self::mouse_up`]. Returns whether anything was
+    /// held (repaint).
+    pub fn capture_lost(&mut self) -> bool {
+        // `|`, not `||`: every page lets go.
+        self.pressed.take().is_some()
+            | self.inbox.cancel()
+            | self.net.page_cancel()
+            | self.recv.page_cancel()
+            | self.fwd.cancel()
+            | self.ups.page_cancel()
+            | self.nas.page_cancel()
+            | self.about.page_cancel()
+            | self.over.page_cancel()
+            | self.home.page_cancel()
+            | self.nas_set.page_cancel()
+            | self.guard.page_cancel()
+            | self.ups_set.page_cancel()
     }
 
     pub fn hand_cursor(&self) -> bool {
@@ -2301,6 +2338,846 @@ mod tests {
         assert!(t.iter().any(|s| s.contains("50,000")));
         assert!(t.iter().any(|s| s.contains("通知保留")), "breadcrumb");
         assert!(!t.iter().any(|s| s.contains("規劃中")));
+    }
+
+    /// The texts a form page shows now.
+    fn shown<P: FormPage>(p: &P) -> Vec<String> {
+        let m = ApproxMeasure { dpi: 96 };
+        p.build(Rect::new(195, 0, 945, 900), 96, &m)
+            .0
+            .into_iter()
+            .filter_map(|e| match e {
+                crate::form::El::Text(_, t, ..)
+                | crate::form::El::Para(_, t, ..)
+                | crate::form::El::Center(_, t, ..) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn connected() -> ControlCenter {
+        let service = ServiceView {
+            connected: true,
+            ..Default::default()
+        };
+        let mut cc = ControlCenter::new(Lang::Zh, service, 0);
+        cc.take_commands();
+        cc
+    }
+
+    /// The pages that asked for a save, in any order.
+    fn savers(sent: &[UiCommand]) -> Vec<crate::bridge::Origin> {
+        sent.iter()
+            .filter_map(|c| match c {
+                UiCommand::ApplyConfig(o, _) => Some(*o),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// S10: two pages save one after the other (the first is still waiting for UAC). Each
+    /// answer, a declined UAC prompt and a failure included, is shown by the page that asked
+    /// and leaves the other one waiting for its own.
+    #[test]
+    fn each_save_is_answered_to_its_own_page() {
+        use crate::bridge::Origin;
+        use crate::guard_page::Item;
+        let cancelled = "已取消（未允許系統管理員權限）";
+        let mut cc = connected();
+        cc.apply(UiEvent::Guard(Box::default()));
+        cc.apply(UiEvent::Updates(nlm_core::update::UpdateConfig { daily: true }));
+        cc.guard.click(GuardHit::Toggle(Item::ArpPin));
+        cc.about.click(AboutHit::Daily);
+        let mut asked = savers(&cc.take_commands());
+        asked.sort_by_key(|o| *o as u8);
+        assert_eq!(asked, [Origin::Guard, Origin::About]);
+        // The first answer is the network protection page's: UAC was declined.
+        cc.apply(UiEvent::NetworkApplied(Origin::Guard, Err(cancelled.into())));
+        assert!(shown(&cc.guard).iter().any(|t| t == cancelled));
+        let about = shown(&cc.about);
+        assert!(about.iter().any(|t| t == "儲存中…"), "{about:?}");
+        assert!(!about.iter().any(|t| t == cancelled));
+        assert_eq!(cc.take_commands(), [], "the About page has not been answered");
+        // Then the About page's own failure: shown there, and only there.
+        cc.apply(UiEvent::NetworkApplied(Origin::About, Err("access denied".into())));
+        let about = shown(&cc.about);
+        assert!(about.iter().any(|t| t == "access denied"), "{about:?}");
+        assert!(!about.iter().any(|t| t == "儲存中…"));
+        let guard = shown(&cc.guard);
+        assert!(guard.iter().any(|t| t == cancelled) && !guard.iter().any(|t| t == "access denied"));
+        assert_eq!(cc.take_commands(), [UiCommand::LoadUpdates]);
+    }
+
+    fn ups_view(host: &str) -> UiEvent {
+        let mut config = nlm_core::ups::UpsConfig {
+            enabled: true,
+            host: host.into(),
+            ups_name: "qnapups".into(),
+            ..Default::default()
+        };
+        config.shutdown.enabled = true;
+        UiEvent::Ups(Box::new(crate::bridge::UpsView {
+            config,
+            status: nlm_core::ups::UpsStatus {
+                password_set: true,
+                ..Default::default()
+            },
+            host: "192.168.137.1".parse().unwrap(),
+            reservations: Vec::new(),
+        }))
+    }
+
+    fn nas_view(url: &str) -> UiEvent {
+        UiEvent::Nas(Box::new(crate::bridge::NasView {
+            config: nlm_core::nas::NasConfig {
+                enabled: true,
+                url: url.into(),
+                ..Default::default()
+            },
+            status: nlm_core::nas::NasStatus {
+                username_set: true,
+                password_set: true,
+                ..Default::default()
+            },
+            reservations: Vec::new(),
+        }))
+    }
+
+    /// The UPS has two instances (the state page and the one under Settings): a save is
+    /// answered to the one that asked. What it reads afterwards reaches both, so the other
+    /// one goes on from the saved settings.
+    #[test]
+    fn the_two_ups_pages_are_answered_apart() {
+        use crate::bridge::{ConfigChange, Origin};
+        let loads = |sent: &[UiCommand]| sent.iter().filter(|c| matches!(c, UiCommand::LoadUps(_))).count();
+        let mut cc = connected();
+        cc.apply(ups_view("192.168.137.92"));
+        cc.ups_set.click(UpsHit::LinkLossOn);
+        cc.ups.click(UpsHit::SelfTestOn);
+        let mut asked = savers(&cc.take_commands());
+        asked.sort_by_key(|o| *o as u8);
+        assert_eq!(asked, [Origin::Ups, Origin::UpsSettings]);
+        // The Settings instance is answered: it alone reads again.
+        cc.apply(UiEvent::NetworkApplied(Origin::UpsSettings, Ok(Vec::new())));
+        assert_eq!(loads(&cc.take_commands()), 1);
+        // What it reads reaches both. The state page is still waiting for its own answer.
+        cc.apply(ups_view("10.9.8.7"));
+        cc.ups.click(UpsHit::LinkLossOn);
+        assert_eq!(cc.take_commands(), [], "the state page is still saving");
+        cc.apply(UiEvent::NetworkApplied(Origin::Ups, Err("no".into())));
+        assert_eq!(loads(&cc.take_commands()), 1);
+        cc.apply(ups_view("10.9.8.7"));
+        // Its next save starts from the settings the other instance saved and read.
+        cc.ups.click(UpsHit::LinkLossOn);
+        match cc.take_commands().as_slice() {
+            [UiCommand::ApplyConfig(Origin::Ups, c)] => match &**c {
+                ConfigChange::Ups { ups, .. } => assert_eq!(ups.host, "10.9.8.7"),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// S6: the UPS history cannot be read. Both instances still get the settings: the one
+    /// under Settings saves, the state page says on its charts why they are empty.
+    #[test]
+    fn a_failed_ups_history_keeps_the_settings() {
+        use crate::bridge::Origin;
+        let mut cc = connected();
+        cc.ups.load();
+        cc.ups_set.load();
+        cc.take_commands();
+        cc.apply(ups_view("192.168.137.92"));
+        cc.apply(UiEvent::UpsHistoryFailed("database is locked".into()));
+        let state = shown(&cc.ups);
+        assert!(
+            state.iter().any(|t| t == "無法讀取歷史記錄：database is locked"),
+            "{state:?}"
+        );
+        assert!(!state.iter().any(|t| t == "這段時間沒有記錄。"));
+        assert!(!shown(&cc.ups_set).iter().any(|t| t.contains("database is locked")));
+        cc.ups_set.click(UpsHit::LinkLossOn);
+        assert_eq!(savers(&cc.take_commands()), [Origin::UpsSettings]);
+    }
+
+    /// An error reaches the page that sends that kind of request, and is shown there only.
+    #[test]
+    fn an_error_is_shown_by_the_page_that_asked() {
+        use crate::bridge::Asked;
+        let mut cc = connected();
+        cc.net.load();
+        cc.ups_set.load();
+        cc.apply(UiEvent::Retention(nlm_core::config::RetentionPolicy::default()));
+        cc.apply(UiEvent::Error(Asked::Network, "network read".into()));
+        assert_eq!(shown(&cc.net), ["network read"]);
+        assert!(!shown(&cc.ups_set).iter().any(|t| t.contains("network read")));
+        cc.apply(UiEvent::Error(Asked::Ups, "ups read".into()));
+        assert!(shown(&cc.ups_set).iter().any(|t| t == "無法讀取 UPS 設定：ups read"));
+        assert_eq!(shown(&cc.net), ["network read"]);
+        cc.recv.area = Area::Retention;
+        cc.apply(UiEvent::Error(Asked::Retention, "retention".into()));
+        assert!(shown(&cc.recv).iter().any(|t| t == "retention"));
+        assert!(!shown(&cc.net).iter().any(|t| t == "retention"));
+        assert!(!shown(&cc.ups_set).iter().any(|t| t == "retention"));
+    }
+
+    /// The pages waiting for the answer to a save.
+    fn waiting(cc: &ControlCenter) -> Vec<crate::bridge::Origin> {
+        use crate::bridge::Origin;
+        use crate::{about, forward, guard_page, nas, network, receivers, ups};
+        Origin::ALL
+            .into_iter()
+            .filter(|o| match o {
+                Origin::Network => network::tests::is_saving(&cc.net),
+                Origin::Receivers => receivers::tests::is_saving(&cc.recv),
+                Origin::Forward => forward::tests::is_saving(&cc.fwd),
+                Origin::Ups => ups::tests::is_saving(&cc.ups),
+                Origin::UpsSettings => ups::tests::is_saving(&cc.ups_set),
+                Origin::Nas => nas::tests::is_saving(&cc.nas),
+                Origin::NasSettings => nas::tests::is_saving(&cc.nas_set),
+                Origin::Guard => guard_page::tests::is_saving(&cc.guard),
+                Origin::About => about::tests::is_saving(&cc.about),
+            })
+            .collect()
+    }
+
+    /// Every page is saving. The answer for each origin, passed through the control
+    /// center, ends the wait of that page and of no other.
+    #[test]
+    fn the_answer_for_each_origin_reaches_its_page_only() {
+        use crate::bridge::Origin;
+        use crate::{about, forward, guard_page, nas, network, receivers, ups};
+        for own in Origin::ALL {
+            let mut cc = connected();
+            cc.net = network::tests::saving();
+            cc.recv = receivers::tests::saving();
+            cc.fwd = forward::tests::saving();
+            cc.ups = ups::tests::saving(false);
+            cc.ups_set = ups::tests::saving(true);
+            cc.nas = nas::tests::saving(false);
+            cc.nas_set = nas::tests::saving(true);
+            cc.guard = guard_page::tests::saving();
+            cc.about = about::tests::saving();
+            assert_eq!(waiting(&cc), Origin::ALL);
+            cc.apply(UiEvent::NetworkApplied(own, Err("已取消".into())));
+            let others: Vec<Origin> = Origin::ALL.into_iter().filter(|o| *o != own).collect();
+            assert_eq!(waiting(&cc), others, "{own:?}");
+        }
+    }
+
+    /// The same for the two NAS instances.
+    #[test]
+    fn the_two_nas_pages_are_answered_apart() {
+        use crate::bridge::{ConfigChange, Origin};
+        let mut cc = connected();
+        cc.apply(nas_view("http://192.168.137.92:8080"));
+        cc.nas_set.click(NasHit::Enabled);
+        cc.nas.click(NasHit::Enabled);
+        let mut asked = savers(&cc.take_commands());
+        asked.sort_by_key(|o| *o as u8);
+        assert_eq!(asked, [Origin::Nas, Origin::NasSettings]);
+        cc.apply(UiEvent::NetworkApplied(Origin::NasSettings, Err("no".into())));
+        assert_eq!(cc.take_commands(), [UiCommand::LoadNas]);
+        assert!(shown(&cc.nas_set).iter().any(|t| t == "no"));
+        assert!(!shown(&cc.nas).iter().any(|t| t == "no"));
+        // What the Settings instance reads reaches the state page as well.
+        cc.apply(nas_view("http://10.9.8.7:8080"));
+        cc.apply(UiEvent::NetworkApplied(Origin::Nas, Ok(Vec::new())));
+        assert_eq!(cc.take_commands(), [UiCommand::LoadNas]);
+        cc.apply(nas_view("http://10.9.8.7:8080"));
+        cc.nas.click(NasHit::Enabled);
+        match cc.take_commands().as_slice() {
+            [UiCommand::ApplyConfig(Origin::Nas, c)] => match &**c {
+                ConfigChange::Nas { nas, .. } => assert_eq!(nas.url, "http://10.9.8.7:8080"),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An operation is answered to the page that asked: that one says it failed, no other
+    /// does, and it goes with that page's next success or read, not with pushed data.
+    #[test]
+    fn a_failed_operation_is_shown_by_its_page_only() {
+        use crate::bridge::{Operation, Origin};
+        let all = |cc: &ControlCenter| -> Vec<(Origin, Vec<String>)> {
+            vec![
+                (Origin::Network, shown(&cc.net)),
+                (Origin::Receivers, shown(&cc.recv)),
+                (Origin::Forward, crate::forward::tests::shown(&cc.fwd)),
+                (Origin::Ups, shown(&cc.ups)),
+                (Origin::UpsSettings, shown(&cc.ups_set)),
+                (Origin::Nas, shown(&cc.nas)),
+                (Origin::NasSettings, shown(&cc.nas_set)),
+                (Origin::Guard, shown(&cc.guard)),
+                (Origin::About, shown(&cc.about)),
+            ]
+        };
+        let failing = |cc: &ControlCenter| -> Vec<Origin> {
+            all(cc)
+                .into_iter()
+                .filter(|(_, t)| t.iter().any(|t| t.contains("操作失敗") || t.contains("pipe")))
+                .map(|(o, _)| o)
+                .collect()
+        };
+        let ups = || {
+            UiEvent::Ups(Box::new(crate::bridge::UpsView {
+                config: Default::default(),
+                status: Default::default(),
+                host: std::net::Ipv4Addr::new(192, 168, 137, 1),
+                reservations: Vec::new(),
+            }))
+        };
+        let forward = || {
+            UiEvent::Forward(Box::new(crate::bridge::ForwardView {
+                config: Default::default(),
+                status: Default::default(),
+                receivers: Default::default(),
+            }))
+        };
+        type Case = (Origin, Operation, fn(&mut ControlCenter), fn(&mut ControlCenter));
+        let cases: [Case; 3] = [
+            (
+                Origin::Ups,
+                Operation::CancelShutdown,
+                |cc| cc.ups.click(crate::ups::UpsHit::CancelShutdown),
+                |cc| cc.ups.load(),
+            ),
+            (
+                Origin::Nas,
+                Operation::RefreshNas,
+                |cc| cc.nas.click(NasHit::Refresh),
+                |cc| cc.nas.load(),
+            ),
+            (
+                Origin::Forward,
+                Operation::RetryDeliveries,
+                |cc| cc.fwd.click(crate::forward::FwdHit::RetryFailed),
+                |cc| cc.fwd.load(),
+            ),
+        ];
+        for (own, op, start, read) in cases {
+            let mut cc = connected();
+            let data = |cc: &mut ControlCenter| {
+                cc.apply(ups());
+                cc.apply(nas_view("http://192.168.137.92:8080"));
+                cc.apply(forward());
+            };
+            data(&mut cc);
+            start(&mut cc);
+            assert_eq!(cc.take_commands(), [UiCommand::Operate(own, op)]);
+            cc.apply(UiEvent::Operated(own, Err("pi\u{202E}pe".into())));
+            assert_eq!(failing(&cc), [own]);
+            let line = all(&cc).into_iter().find(|x| x.0 == own).unwrap().1;
+            assert!(line.iter().any(|t| t == "操作失敗：pipe"), "{line:?}");
+            // Pushed states, and data this page did not ask for since, change nothing.
+            cc.apply(UiEvent::UpsStatus(Box::default()));
+            cc.apply(UiEvent::NasStatus(Box::default()));
+            cc.apply(UiEvent::ForwardStatus(Default::default()));
+            data(&mut cc);
+            for o in Origin::ALL.into_iter().filter(|o| *o != own) {
+                cc.apply(UiEvent::Operated(o, Ok(())));
+            }
+            assert_eq!(failing(&cc), [own]);
+            // The next success clears it.
+            cc.apply(UiEvent::Operated(own, Ok(())));
+            assert_eq!(failing(&cc), []);
+            // So does a read asked for since.
+            cc.apply(UiEvent::Operated(own, Err("pipe".into())));
+            read(&mut cc);
+            assert_eq!(failing(&cc), [own]);
+            data(&mut cc);
+            assert_eq!(failing(&cc), []);
+        }
+        // The notification center's own requests are answered to it alone, and the others'
+        // failures are not its.
+        let mut cc = connected();
+        for o in Origin::ALL {
+            cc.apply(UiEvent::Operated(o, Err("pipe".into())));
+        }
+        for a in crate::bridge::Asked::ALL {
+            cc.apply(UiEvent::Error(a, "pipe".into()));
+        }
+        assert_eq!(crate::inbox::tests::message(&mut cc.inbox), None);
+        let mut cc = connected();
+        cc.apply(UiEvent::InboxAnswered(
+            Box::new(UiCommand::MarkAllRead),
+            Err("pipe".into()),
+        ));
+        assert_eq!(failing(&cc), []);
+        assert_eq!(
+            crate::inbox::tests::message(&mut cc.inbox).as_deref(),
+            Some("操作失敗：pipe")
+        );
+        // Refreshing the NAS clears the line at once.
+        let mut cc = connected();
+        cc.apply(nas_view("http://192.168.137.92:8080"));
+        cc.apply(UiEvent::Operated(Origin::Nas, Err("pipe".into())));
+        cc.nas.click(NasHit::Refresh);
+        assert_eq!(failing(&cc), []);
+    }
+
+    /// The failure of an operation is not the answer to a save, nor to a read.
+    #[test]
+    fn a_failed_operation_ends_no_save() {
+        use crate::bridge::Origin;
+        let mut cc = connected();
+        cc.fwd = crate::forward::tests::saving();
+        cc.ups = crate::ups::tests::saving(false);
+        cc.nas = crate::nas::tests::saving(false);
+        for o in Origin::ALL {
+            cc.apply(UiEvent::Operated(o, Err("pipe".into())));
+            cc.apply(UiEvent::Operated(o, Ok(())));
+        }
+        assert!(crate::forward::tests::is_saving(&cc.fwd));
+        assert!(crate::ups::tests::is_saving(&cc.ups));
+        assert!(crate::nas::tests::is_saving(&cc.nas));
+    }
+}
+
+/// Losing the mouse capture while a button is held (`ControlCenter::capture_lost`): the
+/// press and every drag end there, and nothing is carried out.
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use crate::form::El;
+    use nlm_core::ups::{UpsLogEntry, UpsSample, UpsStats, UpsStatus};
+    use nlm_fluent::frame::{ApproxMeasure, Op};
+    use nlm_fluent::theme::Accent;
+    use std::time::Duration;
+
+    const MS: ApproxMeasure = ApproxMeasure { dpi: 96 };
+
+    /// Long after `t0`, when no animation runs any more.
+    fn cx(h: i32, t0: Instant) -> Cx<'static> {
+        Cx {
+            shift: false,
+            w: 1140,
+            h,
+            dpi: 96,
+            measure: &MS,
+            now: t0 + Duration::from_secs(5),
+        }
+    }
+
+    fn ups(events: usize) -> UiEvent {
+        let config = nlm_core::ups::UpsConfig {
+            enabled: true,
+            host: "nas.example".into(),
+            ups_name: "qnapups".into(),
+            ..Default::default()
+        };
+        UiEvent::Ups(Box::new(crate::bridge::UpsView {
+            config,
+            status: UpsStatus {
+                events: (0..events)
+                    .map(|i| UpsLogEntry {
+                        ts: 1_795_300_000 + i as i64 * 60,
+                        level: "info".into(),
+                        text: format!("event {i}"),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            host: "192.168.137.1".parse().unwrap(),
+            reservations: Vec::new(),
+        }))
+    }
+
+    /// The control center on `page` (`sub` when it is Settings), everything at rest.
+    fn at(page: Page, sub: SetSub, t0: Instant) -> ControlCenter {
+        let service = ServiceView {
+            connected: true,
+            ..Default::default()
+        };
+        let mut cc = ControlCenter::new(Lang::Zh, service, 0);
+        cc.show_page(page, t0);
+        if page == Page::Settings {
+            cc.open_settings(sub, t0);
+        }
+        cc.apply(ups(30));
+        cc.apply(UiEvent::Guard(Box::default()));
+        cc.apply(UiEvent::Network(Box::new(crate::bridge::NetView {
+            config: Default::default(),
+            report: nlm_core::net::NetworkReport {
+                adapters: Ok(Vec::new()),
+                ics_error: None,
+                udp67: Ok(Vec::new()),
+                netnat: Ok(Vec::new()),
+                neighbors: Ok(Vec::new()),
+            },
+            journal: Default::default(),
+            dhcp: Default::default(),
+        })));
+        cc.apply(UiEvent::Forward(Box::new(crate::bridge::ForwardView {
+            config: Default::default(),
+            status: Default::default(),
+            receivers: Default::default(),
+        })));
+        cc.take_commands();
+        cc
+    }
+
+    fn draw(cc: &mut ControlCenter, cx: &Cx) -> Vec<Op> {
+        cc.paint(cx, &Theme::new(true, Accent::default()), false).ops
+    }
+
+    /// The first point of the area `within` that `want` accepts.
+    fn find(cc: &ControlCenter, cx: &Cx, within: Rect, want: impl Fn(Hit) -> bool) -> Option<(i32, i32)> {
+        (within.y..within.bottom())
+            .step_by(6)
+            .flat_map(|y| (within.x..within.right()).step_by(4).map(move |x| (x, y)))
+            .find(|(x, y)| cc.hit(*x, *y, cx).is_some_and(&want))
+    }
+
+    /// The left end of the row on the UPS page (not scrolled) that does `what`.
+    fn ups_row(cc: &ControlCenter, cx: &Cx, what: UpsHit) -> (i32, i32) {
+        let panel = cc.panel(cx.w, cx.h, cx.dpi, cx.now);
+        let r = cc
+            .ups
+            .build(panel, cx.dpi, cx.measure)
+            .0
+            .into_iter()
+            .find_map(|e| match e {
+                El::Row(r, h, _) if h == what => Some(r),
+                _ => None,
+            });
+        let r = r.unwrap_or_else(|| panic!("{what:?}: no such row"));
+        let at = (r.x + 4, r.y + 4);
+        assert_eq!(cc.hit(at.0, at.1, cx), Some(Hit::Ups(FHit::Do(what))));
+        at
+    }
+
+    /// What Ctrl+C copies: the selected text of the focused box.
+    fn copied(cc: &mut ControlCenter, cx: &Cx) -> Option<String> {
+        cc.key(&Key::Copy, cx).clipboard
+    }
+
+    /// Whether the page shown holds its scroll thumb.
+    fn grabbed(cc: &ControlCenter) -> bool {
+        match cc.page() {
+            Page::Notifications => cc.inbox.dragging(),
+            Page::Forward => cc.fwd.dragging(),
+            _ => on_fp_ref!(cc, cc.fp().unwrap(), p, _w, _u, p.form().grab.is_some()),
+        }
+    }
+
+    fn a_scrollbar(h: Hit) -> bool {
+        matches!(
+            h,
+            Hit::Inbox(InboxHit::Scrollbar)
+                | Hit::Fwd(FwdHit::Scrollbar)
+                | Hit::Net(FHit::Scrollbar)
+                | Hit::Recv(FHit::Scrollbar)
+                | Hit::Ups(FHit::Scrollbar)
+                | Hit::Nas(FHit::Scrollbar)
+                | Hit::About(FHit::Scrollbar)
+                | Hit::Over(FHit::Scrollbar)
+                | Hit::Home(FHit::Scrollbar)
+                | Hit::NasSet(FHit::Scrollbar)
+                | Hit::Guard(FHit::Scrollbar)
+                | Hit::UpsSet(FHit::Scrollbar)
+        )
+    }
+
+    /// The press mask goes, and a release with no press of its own does nothing, on any kind
+    /// of control. A press of its own still acts, once.
+    #[test]
+    fn a_held_button_is_let_go() {
+        let t0 = Instant::now();
+        let cx = cx(860, t0);
+        let mut cc = at(Page::Overview, SetSub::Home, t0);
+        let (x, y) = (60, 48 + 44 + 10);
+        cc.mouse_move(x, y, &cx);
+        let rest = draw(&mut cc, &cx);
+        assert!(cc.mouse_down(x, y, &cx));
+        assert_ne!(draw(&mut cc, &cx), rest, "the press mask");
+        assert!(cc.capture_lost(), "repaint");
+        assert_eq!(draw(&mut cc, &cx), rest);
+        assert!(!cc.mouse_up(x, y, &cx));
+        assert_eq!(cc.page(), Page::Overview);
+        assert!(cc.take_commands().is_empty());
+        cc.mouse_down(x, y, &cx);
+        cc.mouse_up(x, y, &cx);
+        assert_eq!(cc.page(), Page::Notifications);
+        assert_eq!(cc.take_commands().len(), 1);
+
+        // A control in a page.
+        let mut cc = at(Page::Ups, SetSub::Home, t0);
+        let cx = self::cx(3000, t0);
+        let (x, y) = ups_row(&cc, &cx, UpsHit::ToggleEvents);
+        let rest = draw(&mut cc, &cx);
+        cc.mouse_down(x, y, &cx);
+        assert!(cc.capture_lost());
+        cc.mouse_up(x, y, &cx);
+        assert_eq!(draw(&mut cc, &cx), rest, "still collapsed");
+        cc.mouse_down(x, y, &cx);
+        cc.mouse_up(x, y, &cx);
+        assert_ne!(draw(&mut cc, &cx), rest, "expanded");
+    }
+
+    /// Nothing held: no repaint and no effect. (With a menu, a dialog or a focused box: below.)
+    #[test]
+    fn nothing_held_changes_nothing() {
+        let t0 = Instant::now();
+        let cx = cx(860, t0);
+        for page in PAGES {
+            let mut cc = at(page, SetSub::Home, t0);
+            let rest = draw(&mut cc, &cx);
+            assert!(!cc.capture_lost(), "{page:?}");
+            assert_eq!(draw(&mut cc, &cx), rest, "{page:?}");
+        }
+    }
+
+    /// Every page with a scroll bar: the thumb is let go where it is.
+    #[test]
+    fn a_scroll_drag_ends_on_every_page() {
+        let t0 = Instant::now();
+        let cx = cx(230, t0);
+        let pages = PAGES
+            .into_iter()
+            .filter(|p| *p != Page::Settings)
+            .map(|p| (p, SetSub::Home));
+        let areas = SetSub::ALL.into_iter().map(|s| (Page::Settings, s));
+        for (page, sub) in pages.chain(areas) {
+            let name = format!("{page:?} {sub:?}");
+            let mut cc = at(page, sub, t0);
+            if page == Page::Notifications {
+                let list = (1..=60).map(|i| crate::inbox::tests::n(i, true)).collect();
+                cc.apply(UiEvent::Inbox(list));
+            }
+            draw(&mut cc, &cx);
+            // The bar is at the right edge of the page, or of the notification list.
+            let mut bars = [Rect::new(1100, 100, 40, 130), Rect::new(200, 100, 940, 130)].into_iter();
+            let (x, y) = bars
+                .find_map(|r| find(&cc, &cx, r, a_scrollbar))
+                .unwrap_or_else(|| panic!("{name}: no scroll bar"));
+            assert!(cc.mouse_down(x, y, &cx), "{name}");
+            cc.mouse_move(x, y + 300, &cx);
+            let low = draw(&mut cc, &cx);
+            // Outside the window the drag goes on.
+            cc.mouse_move(x, y - 1000, &cx);
+            assert_ne!(draw(&mut cc, &cx), low, "{name}: the drag scrolls");
+            cc.mouse_move(x, y + 300, &cx);
+            assert!(grabbed(&cc), "{name}");
+            assert!(cc.capture_lost(), "{name}: repaint");
+            assert!(!grabbed(&cc), "{name}: the thumb is let go");
+            // Compared with the pointer in one place, so that only scrolling could differ.
+            cc.mouse_move(x, y, &cx);
+            let stopped = draw(&mut cc, &cx);
+            cc.mouse_move(x, y - 1000, &cx);
+            cc.mouse_move(x, y, &cx);
+            assert_eq!(draw(&mut cc, &cx), stopped, "{name}: stays where it was");
+            assert!(!cc.mouse_up(x, y, &cx), "{name}");
+            assert!(!cc.capture_lost(), "{name}: nothing held any more");
+        }
+    }
+
+    /// The UPS event list has a scroll bar of its own.
+    #[test]
+    fn the_event_list_stops_following_the_pointer() {
+        let t0 = Instant::now();
+        let cx = cx(3000, t0);
+        let mut cc = at(Page::Ups, SetSub::Home, t0);
+        cc.ups.page_up(FHit::Do(UpsHit::ToggleEvents));
+        draw(&mut cc, &cx);
+        let (x, y) = ups_row(&cc, &cx, UpsHit::EventsBar);
+        let first = |ops: &[Op]| {
+            ops.iter().find_map(|o| match o {
+                Op::Text(t) if t.text.contains("event 29") => Some(t.rect.y),
+                _ => None,
+            })
+        };
+        let top = first(&draw(&mut cc, &cx)).expect("the newest event");
+        cc.mouse_down(x, y, &cx);
+        assert!(cc.mouse_move(x, y + 100, &cx));
+        let moved = first(&draw(&mut cc, &cx));
+        assert_ne!(moved, Some(top), "the drag scrolls the list");
+        assert!(cc.capture_lost());
+        cc.mouse_move(x, y + 300, &cx);
+        assert_eq!(first(&draw(&mut cc, &cx)), moved);
+        cc.mouse_up(x, y + 300, &cx);
+        assert_eq!(first(&draw(&mut cc, &cx)), moved);
+    }
+
+    /// A period being marked on a UPS chart is dropped: no zoom, nothing is read. A complete
+    /// drag still zooms once, also when it ends outside the window.
+    #[test]
+    fn a_chart_selection_is_dropped() {
+        let t0 = Instant::now();
+        let cx = cx(3000, t0);
+        let mut cc = at(Page::Ups, SetSub::Home, t0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let samples = (0..30)
+            .map(|i| UpsSample {
+                ts: now - (30 - i) * 600,
+                status: "OL".into(),
+                load: Some(20.0),
+                charge: Some(100.0),
+                ..Default::default()
+            })
+            .collect();
+        cc.apply(UiEvent::UpsHistory(samples, UpsStats::default()));
+        cc.take_commands();
+        draw(&mut cc, &cx);
+        let panel = cc.panel(cx.w, cx.h, cx.dpi, cx.now);
+        let zone = cc
+            .ups
+            .build(panel, 96, &MS)
+            .0
+            .into_iter()
+            .find_map(|e| match e {
+                El::Zone(r, UpsHit::Zoom) => Some(r),
+                _ => None,
+            })
+            .expect("a chart that zooms");
+        let (a, b, y) = (zone.x + zone.w / 3, zone.x + 2 * zone.w / 3, zone.y + zone.h / 2);
+        cc.mouse_move(a, y, &cx);
+        let rest = draw(&mut cc, &cx);
+        assert_eq!(cc.hit(a, y, &cx), Some(Hit::Ups(FHit::Do(UpsHit::Zoom))));
+
+        cc.mouse_down(a, y, &cx);
+        assert!(cc.mouse_move(b, y, &cx));
+        assert_ne!(draw(&mut cc, &cx), rest, "the marked period");
+        assert!(cc.capture_lost());
+        cc.mouse_move(a, y, &cx);
+        assert_eq!(draw(&mut cc, &cx), rest, "no mark, the same range");
+        cc.mouse_move(b, y, &cx);
+        cc.mouse_up(b, y, &cx);
+        assert!(cc.take_commands().is_empty(), "nothing is read");
+        cc.mouse_move(a, y, &cx);
+        assert_eq!(draw(&mut cc, &cx), rest);
+
+        cc.mouse_down(a, y, &cx);
+        cc.mouse_move(5000, y, &cx);
+        cc.mouse_up(5000, y, &cx);
+        assert!(matches!(
+            cc.take_commands().as_slice(),
+            [UiCommand::LoadUpsRange(from, to)] if from < to
+        ));
+    }
+
+    /// Drags across the box at `r`, loses the capture half way, and checks that the selected
+    /// text stays as it was then; the focus stays too (Ctrl+C still answers).
+    fn selection_stays(cc: &mut ControlCenter, r: Rect, cx: &Cx, name: &str) {
+        let y = r.y + r.h / 2;
+        cc.mouse_down(r.x + 12, y, cx);
+        cc.mouse_move(r.x + 40, y, cx);
+        let part = copied(cc, cx).unwrap_or_else(|| panic!("{name}: a selection"));
+        assert!(cc.capture_lost(), "{name}: repaint");
+        assert_eq!(copied(cc, cx).as_ref(), Some(&part), "{name}");
+        cc.mouse_move(r.x + 90, y, cx);
+        assert_eq!(copied(cc, cx).as_ref(), Some(&part), "{name}: no longer follows");
+        cc.mouse_up(r.x + 90, y, cx);
+        assert_eq!(copied(cc, cx).as_ref(), Some(&part), "{name}");
+        // Without the loss it follows the pointer, also outside the box.
+        cc.mouse_down(r.x + 12, y, cx);
+        cc.mouse_move(5000, y + 500, cx);
+        cc.mouse_up(5000, y + 500, cx);
+        let all = copied(cc, cx).unwrap();
+        assert!(all.len() > part.len(), "{name}: {part:?} {all:?}");
+    }
+
+    #[test]
+    fn selected_text_stays() {
+        let t0 = Instant::now();
+        let cx = cx(860, t0);
+        let typed = || Key::Paste("abcdefghijklmnopqrstuvwxyz".into());
+
+        let mut cc = at(Page::Notifications, SetSub::Home, t0);
+        draw(&mut cc, &cx);
+        let r = cc.inbox.title_search.expect("the search box");
+        cc.mouse_down(r.x + 40, r.y + 10, &cx);
+        cc.mouse_up(r.x + 40, r.y + 10, &cx);
+        cc.key(&typed(), &cx);
+        selection_stays(&mut cc, r.offset(24, 0), &cx, "notification search");
+
+        let mut cc = at(Page::Settings, SetSub::Home, t0);
+        draw(&mut cc, &cx);
+        let r = cc.find.field.expect("find a setting");
+        cc.mouse_down(r.x + 40, r.y + 10, &cx);
+        cc.mouse_up(r.x + 40, r.y + 10, &cx);
+        cc.key(&typed(), &cx);
+        selection_stays(&mut cc, r.offset(24, 0), &cx, "find a setting");
+        assert_eq!(cc.find.query(), "abcdefghijklmnopqrstuvwxyz");
+
+        // A box in a dialog: the dialog stays open with what was typed.
+        let mut cc = at(Page::Settings, SetSub::Ups, t0);
+        cc.ups_set.page_up(FHit::Do(UpsHit::Edit(crate::ups::Sect::Conn)));
+        cc.take_commands();
+        let panel = cc.panel(cx.w, cx.h, cx.dpi, cx.now);
+        let r = cc
+            .ups_set
+            .modal(panel, 96, &MS)
+            .expect("a dialog")
+            .into_iter()
+            .find_map(|e| match e {
+                El::Input(r, UpsField::Host, _) => Some(r),
+                _ => None,
+            })
+            .expect("the server box");
+        cc.mouse_down(r.x + 40, r.y + 10, &cx);
+        cc.mouse_up(r.x + 40, r.y + 10, &cx);
+        cc.key(&Key::SelectAll, &cx);
+        cc.key(&typed(), &cx);
+        selection_stays(&mut cc, r, &cx, "a dialog's box");
+        assert!(cc.modal_open(panel, 96, &MS));
+        assert_eq!(
+            cc.ups_set.form().inputs[&UpsField::Host].text(),
+            "abcdefghijklmnopqrstuvwxyz"
+        );
+        assert!(!cc.capture_lost(), "a dialog and a focused box are not held");
+        assert!(cc.take_commands().is_empty());
+
+        // The forwarding page keeps its own boxes and dialogs.
+        let mut cc = at(Page::Forward, SetSub::Home, t0);
+        cc.fwd.click(FwdHit::AddChannel);
+        assert!(cc.fwd.has_dialog());
+        let a_box = |h| matches!(h, Hit::Fwd(FwdHit::Input(_)));
+        let (x, y) = find(&cc, &cx, panel, a_box).expect("a box");
+        cc.mouse_down(x + 40, y, &cx);
+        cc.mouse_up(x + 40, y, &cx);
+        cc.key(&Key::SelectAll, &cx);
+        cc.key(&typed(), &cx);
+        selection_stays(&mut cc, Rect::new(x, y, 200, 2), &cx, "a channel's box");
+        assert!(cc.fwd.has_dialog());
+        assert!(!cc.capture_lost());
+    }
+
+    /// The open menu of the notification center stays open; only its pressed item is let go.
+    #[test]
+    fn an_open_menu_stays_open() {
+        let t0 = Instant::now();
+        let mut cx = cx(860, t0);
+        let mut cc = at(Page::Notifications, SetSub::Home, t0);
+        draw(&mut cc, &cx);
+        let all = Rect::new(200, 0, 940, 860);
+        let button = |h| h == Hit::Inbox(InboxHit::MenuButton(InboxMenu::Level));
+        let (x, y) = find(&cc, &cx, all, button).expect("the level menu");
+        cc.mouse_down(x, y, &cx);
+        cc.mouse_up(x, y, &cx);
+        assert!(cc.inbox.menu_open());
+        assert!(!cc.capture_lost(), "nothing held");
+        cx.now += Duration::from_secs(1);
+        let item = |h| h == Hit::Inbox(InboxHit::MenuItem(2));
+        let (x, y) = find(&cc, &cx, all, item).expect("an item");
+        cc.mouse_move(x, y, &cx);
+        let rest = draw(&mut cc, &cx);
+        assert!(cc.mouse_down(x, y, &cx));
+        assert_ne!(draw(&mut cc, &cx), rest, "pressed");
+        assert!(cc.capture_lost());
+        assert!(cc.inbox.menu_open());
+        assert_eq!(draw(&mut cc, &cx), rest, "not pressed any more");
+        cc.mouse_up(x, y, &cx);
+        assert!(cc.inbox.menu_open());
+        assert!(cc.take_commands().is_empty());
+        cc.mouse_down(x, y, &cx);
+        cc.mouse_up(x, y, &cx);
+        assert!(!cc.inbox.menu_open());
+        assert_eq!(cc.take_commands().len(), 1);
     }
 }
 

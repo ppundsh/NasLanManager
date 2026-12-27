@@ -1,6 +1,7 @@
 //! A small retained layout for form-like pages (UPS, NAS, About): a page builds a list of
 //! elements each frame; painting and hit-testing both use that list, so they never disagree.
 
+use crate::text::{tr, Lang};
 use nlm_fluent::anim::{Fade, TimedSpring};
 use nlm_fluent::color::Rgb;
 use nlm_fluent::frame::{Align, Font, Frame, Measure};
@@ -106,10 +107,33 @@ pub enum El<H, F> {
     Fold(Rect, String, bool, f32),
     /// The end of collapsible content: its bottom (y) laid out in full.
     FoldEnd(i32),
+    /// The start of a message line on its way in or out ([`Notice`]), up to the next
+    /// [`El::FoldEnd`]: (what is seen of it, opacity, still moving). Unlike an
+    /// [`El::Fold`], it is laid out as far as it has come, and so is all below it: a
+    /// dialog's size and the page's height follow it.
+    Reveal(Rect, f32, bool),
     /// A dialog's confirm button (Tor ui-design §6.5): the primary (accent) look, with the
     /// UAC shield when it needs administrator rights: (rect, hit, label, admin, enabled).
     /// Build it with [`dialog_buttons`].
     Confirm(Rect, H, String, bool, bool),
+}
+
+/// How far a fold `h` high moves at progress `t` (Tor ui-design §5.4): (what follows it up,
+/// its content up).
+fn fold_offsets(h: i32, t: f32) -> (i32, i32) {
+    let hidden = 1.0 - t.clamp(0.0, 1.0);
+    let part = |n: i32| (hidden * n as f32).round() as i32;
+    (part(h), part(h.min(20)))
+}
+
+/// What is seen of a fold `h` high now: 14 px wider each side.
+fn fold_clip(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect::new(x - 14, y, w + 28, h)
+}
+
+/// The opacity of a fold's content at progress `t`: 1.35 × t.
+fn fold_alpha(t: f32) -> f32 {
+    (t * 1.35).min(1.0)
 }
 
 /// Applies each fold's progress `t` (from `value(key, open)`) to the laid-out elements
@@ -128,8 +152,7 @@ pub fn apply_folds<H, F>(els: &mut [El<H, F>], value: &dyn Fn(&str, bool) -> f32
         let Some(end) = end else { break };
         let El::FoldEnd(bottom) = els[end] else { break };
         let h = (bottom - area.y).max(0);
-        let collapse = ((1.0 - t.clamp(0.0, 1.0)) * h as f32).round() as i32;
-        let rise = ((1.0 - t.clamp(0.0, 1.0)) * h.min(20) as f32).round() as i32;
+        let (collapse, rise) = fold_offsets(h, t);
         for e in els[..i].iter_mut() {
             if let El::Card(r) = e {
                 if r.y <= area.y && r.bottom() >= bottom {
@@ -144,7 +167,7 @@ pub fn apply_folds<H, F>(els: &mut [El<H, F>], value: &dyn Fn(&str, bool) -> f32
             e.shift(-collapse);
         }
         if let El::Fold(r, _, _, k) = &mut els[i] {
-            *r = Rect::new(area.x - 14, area.y, area.w + 28, h - collapse);
+            *r = fold_clip(area.x, area.y, area.w, h - collapse);
             *k = t;
         }
         if let El::FoldEnd(b) = &mut els[end] {
@@ -422,6 +445,328 @@ pub fn para_lines(m: &dyn Measure, text: &str, font: Font, w: i32) -> i32 {
     ((total + w - 1) / w).max(1)
 }
 
+/// Lines `text` takes in `w`: one when it fits (`para_lines` alone keeps a spare 10 %, which
+/// would call a fitting line two).
+pub fn line_count(ms: &dyn Measure, text: &str, font: Font, w: i32) -> i32 {
+    if ms.text_width(text, font) > w {
+        para_lines(ms, text, font, w)
+    } else {
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Failures a page shows: reading its settings, and the operations it asks for.
+
+/// The longest reason shown, in characters (a few lines of a card).
+const REASON_MAX: usize = 300;
+
+/// Why something failed, in the words of the service or the system, as a page shows it: one
+/// paragraph without control or invisible characters, of bounded length.
+pub fn reason(e: &str) -> String {
+    use nlm_core::notification::{sanitize, truncate_chars};
+    truncate_chars(sanitize(e, false).trim(), REASON_MAX)
+}
+
+/// "Cannot read: why".
+pub fn read_failed_text(l: Lang, why: &str) -> String {
+    format!("{}{why}", tr(l, "無法讀取：", "Cannot read: "))
+}
+
+/// Whether Windows' animation effects are on (Settings › Accessibility › Visual effects).
+#[cfg(all(windows, not(test)))]
+fn animations_on() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut on = windows::core::BOOL(1);
+    // SAFETY: the out pointer is a BOOL, as this query wants.
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut windows::core::BOOL as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    on.as_bool()
+}
+
+#[cfg(all(not(windows), not(test)))]
+fn animations_on() -> bool {
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the system setting. Off, so that a test sees the end state at any time
+    /// unless it asks for the animation (and sets its page's clock).
+    pub(crate) static ANIMATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn animations_on() -> bool {
+    ANIMATIONS.with(|a| a.get())
+}
+
+/// The reason of a failure as a line of the page. It slides in and fades in when there is
+/// one and goes the same way, as collapsible content does (Tor ui-design §5.4); what it said
+/// stays until it is gone. It moves from the moment the reason changes, not from the first
+/// paint: a page opened later finds it settled.
+#[derive(Debug, Default)]
+pub struct Notice {
+    why: Option<String>,
+    /// The last reason, for the way out.
+    last: String,
+    fade: Option<Fade>,
+}
+
+impl Notice {
+    /// The reason from `now` on (`None`: over). Another reason while one is shown takes its
+    /// place without moving.
+    pub fn set(&mut self, why: Option<String>, now: std::time::Instant) {
+        if let Some(w) = &why {
+            self.last.clone_from(w);
+        }
+        if why.is_some() != self.why.is_some() {
+            let (from, to) = if why.is_some() { (0.0, 1.0) } else { (1.0, 0.0) };
+            let settled = |v| Fade::settled_ms(v, nlm_fluent::anim::FOLD_MS);
+            if animations_on() {
+                self.fade.get_or_insert_with(|| settled(from)).set(to, now);
+            } else {
+                self.fade = Some(settled(to));
+            }
+        }
+        self.why = why;
+    }
+
+    /// The reason, while there is one.
+    pub fn why(&self) -> Option<&str> {
+        self.why.as_deref()
+    }
+
+    /// What the line says, also on its way out.
+    pub fn last(&self) -> &str {
+        &self.last
+    }
+
+    /// How far the line has come, 0..=1; `None` when there is nothing to lay out.
+    pub fn shown(&self, now: std::time::Instant) -> Option<f32> {
+        (self.why.is_some() || self.animating(now)).then(|| self.amount(now))
+    }
+
+    /// The same for the space kept below the line, `n` in full.
+    pub fn part(&self, n: i32, now: std::time::Instant) -> i32 {
+        (n as f32 * self.amount(now)).round() as i32
+    }
+
+    fn amount(&self, now: std::time::Instant) -> f32 {
+        let rest = if self.why.is_some() { 1.0 } else { 0.0 };
+        self.fade.as_ref().map_or(rest, |f| f.value(now))
+    }
+
+    pub fn animating(&self, now: std::time::Instant) -> bool {
+        self.fade.as_ref().is_some_and(|f| f.animating(now))
+    }
+}
+
+/// Reading the settings a page shows: asked, answered, or failed and why. The reason stays
+/// until a read succeeds, also while it is read again.
+#[derive(Debug, Default)]
+pub struct Reading {
+    waiting: bool,
+    pub notice: Notice,
+}
+
+impl Reading {
+    /// The settings were asked for.
+    pub fn ask(&mut self) {
+        self.waiting = true;
+    }
+
+    /// They arrived.
+    pub fn done(&mut self, now: std::time::Instant) {
+        self.waiting = false;
+        self.notice.set(None, now);
+    }
+
+    /// They could not be read. An error nobody here waits for is another instance's.
+    pub fn fail(&mut self, e: &str, now: std::time::Instant) {
+        if std::mem::take(&mut self.waiting) {
+            self.notice.set(Some(reason(e)), now);
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.notice.why()
+    }
+
+    /// Whether "read again" does something: the last read failed and no other is under way.
+    pub fn can_retry(&self) -> bool {
+        self.error().is_some() && !self.waiting
+    }
+
+    /// Whether what the page holds may be saved from: read, and not being read again. The
+    /// controls keep their look during a read (it takes a moment); only a failure greys them.
+    pub fn settled(&self) -> bool {
+        self.error().is_none() && !self.waiting
+    }
+}
+
+/// "The operation failed: why".
+pub fn operation_failed_text(l: Lang, why: &str) -> String {
+    format!("{}{why}", tr(l, "操作失敗：", "The operation failed: "))
+}
+
+/// The failure of an operation the page asked for, shown until something it asks for
+/// afterwards succeeds: another operation, or a read. Pushed data does not count.
+#[derive(Debug, Default)]
+pub struct Failure {
+    pub notice: Notice,
+    /// A read was asked for after the failure.
+    reading: bool,
+}
+
+impl Failure {
+    /// How an operation ended.
+    pub fn answered(&mut self, r: Result<(), String>, now: std::time::Instant) {
+        self.reading = false;
+        self.notice.set(r.err().map(|e| reason(&e)), now);
+    }
+
+    /// The page asks for its data.
+    pub fn ask(&mut self) {
+        self.reading = self.notice.why().is_some();
+    }
+
+    /// The data arrived: over, unless the read had started before the failure.
+    pub fn read(&mut self, now: std::time::Instant) {
+        if self.reading {
+            self.clear(now);
+        }
+    }
+
+    /// "Refresh" was clicked.
+    pub fn clear(&mut self, now: std::time::Instant) {
+        self.reading = false;
+        self.notice.set(None, now);
+    }
+
+    /// The line while the failure lasts.
+    #[cfg(test)]
+    pub fn text(&self, l: Lang) -> Option<String> {
+        self.notice.why().map(|w| operation_failed_text(l, w))
+    }
+}
+
+/// Where a message goes at `y`: the text (wrapped when it does not fit) and, right of it, a
+/// flat button.
+pub struct MessageRow {
+    pub text: Rect,
+    pub lines: i32,
+    pub button: Rect,
+    pub bottom: i32,
+}
+
+/// Lays out `text` with a button named `label` in `x .. x + cw`; without one the text takes
+/// the whole width.
+pub fn message_row(x: i32, y: i32, cw: i32, text: &str, label: Option<&str>, dpi: u32, ms: &dyn Measure) -> MessageRow {
+    let s = |n| scale(n, dpi);
+    let button = label.map_or(Rect::default(), |b| row_end_rect(x + cw, y + s(16), b, dpi, ms));
+    let tw = if label.is_some() { button.x - s(12) - x } else { cw }.max(1);
+    let lines = line_count(ms, text, Font::Caption, tw);
+    let text = Rect::new(x, y + s(8), tw, lines * s(18) + s(2));
+    MessageRow {
+        text,
+        lines,
+        button,
+        bottom: text.bottom().max(button.bottom()),
+    }
+}
+
+impl MessageRow {
+    /// The row, laid out from `y` in `x .. x + cw`, as far as it has come (`t`, 0..=1): moved
+    /// up with its bottom where what follows begins, and what is seen of it.
+    pub fn reveal(mut self, (x, y, cw): (i32, i32, i32), t: f32) -> (Self, Rect) {
+        let h = self.bottom - y;
+        let (collapse, rise) = fold_offsets(h, t);
+        self.text.y -= rise;
+        self.button.y -= rise;
+        self.bottom -= collapse;
+        (self, fold_clip(x, y, cw, h - collapse))
+    }
+}
+
+/// The opacity of a [`Notice`]'s line that has come as far as `t`.
+pub fn reveal_alpha(t: f32) -> f32 {
+    fold_alpha(t)
+}
+
+/// The line of `notice` saying `text`, as far as it has come, with a button (hit, label,
+/// enabled); returns the y below. On its way out the button does nothing.
+#[allow(clippy::too_many_arguments)]
+pub fn notice_row<H, F>(
+    v: &mut Vec<El<H, F>>,
+    (x, y, cw): (i32, i32, i32),
+    notice: &Notice,
+    text: String,
+    button: Option<(H, &str, bool)>,
+    now: std::time::Instant,
+    dpi: u32,
+    ms: &dyn Measure,
+) -> i32 {
+    let Some(t) = notice.shown(now) else { return y };
+    let row = message_row(x, y, cw, &text, button.as_ref().map(|b| b.1), dpi, ms);
+    let (row, clip) = row.reveal((x, y, cw), t);
+    v.push(El::Reveal(clip, fold_alpha(t), notice.animating(now)));
+    v.push(message_text(&row, text));
+    if let Some((hit, label, enabled)) = button {
+        let enabled = enabled && notice.why().is_some();
+        v.push(El::Subtle(row.button, hit, label.into(), enabled));
+    }
+    fold_end(v, row.bottom)
+}
+
+/// The message of a failed read with "read again", when there is one; returns the y below.
+#[allow(clippy::too_many_arguments)]
+pub fn read_error_row<H, F>(
+    v: &mut Vec<El<H, F>>,
+    at: (i32, i32, i32),
+    (reading, connected): (&Reading, bool),
+    again: H,
+    l: Lang,
+    now: std::time::Instant,
+    dpi: u32,
+    ms: &dyn Measure,
+) -> i32 {
+    let text = read_failed_text(l, reading.notice.last());
+    let button = (again, tr(l, "重新讀取", "Read again"), connected && reading.can_retry());
+    notice_row(v, at, &reading.notice, text, Some(button), now, dpi, ms)
+}
+
+/// The line of a failed operation, when there is one; returns the y below.
+pub fn failure_row<H, F>(
+    v: &mut Vec<El<H, F>>,
+    at: (i32, i32, i32),
+    failure: &Failure,
+    l: Lang,
+    now: std::time::Instant,
+    dpi: u32,
+    ms: &dyn Measure,
+) -> i32 {
+    let text = operation_failed_text(l, failure.notice.last());
+    notice_row(v, at, &failure.notice, text, None, now, dpi, ms)
+}
+
+/// The text of a [`MessageRow`], in the colour of errors.
+pub fn message_text<H, F>(row: &MessageRow, text: String) -> El<H, F> {
+    if row.lines > 1 {
+        El::Para(row.text, text, Font::Caption, Tone::Err)
+    } else {
+        El::Text(row.text, text, Font::Caption, Tone::Err)
+    }
+}
+
 /// Chevron (Segoe Fluent Icons); up and down chevrons morph instead ([`El::Chevron`]).
 pub const CHEVRON_RIGHT: char = '\u{E76C}';
 
@@ -616,6 +961,12 @@ pub fn field_row<H, F>(
     let r = Rect::new(x + pad + lw, y, box_w.min(w - 2 * pad - lw), s(32));
     v.push(El::Input(r, field, placeholder));
     r
+}
+
+/// The widest box in a [`field_row`] of width `w` that leaves room for a button of width
+/// `button` 8 px to its right.
+pub fn box_beside(w: i32, button: i32, dpi: u32) -> i32 {
+    w - 2 * scale(m::CARD_PAD, dpi) - label_w(w) - scale(8, dpi) - button
 }
 
 /// A settings row with any controls: draws the label; returns the x of the value column.
@@ -1059,6 +1410,8 @@ pub struct Form<F: Copy + Eq + Hash> {
     pub glide_at: Option<std::time::Instant>,
     /// A read-out is still moving: the window keeps repainting.
     pub gliding: bool,
+    /// A message line drawn last was on its way in or out ([`El::Reveal`]).
+    revealing: bool,
     /// Springs of the controls on this page, by a key made from the control's hit value:
     /// toggle knobs and segmented-control pill edges (Tor ui-design §5.2).
     springs: Vec<(String, TimedSpring)>,
@@ -1087,6 +1440,7 @@ impl<F: Copy + Eq + Hash> Default for Form<F> {
             glides: Vec::new(),
             glide_at: None,
             gliding: false,
+            revealing: false,
             springs: Vec::new(),
             hovers: Vec::new(),
             folds: Vec::new(),
@@ -1103,6 +1457,11 @@ pub fn viewport(panel: Rect, dpi: u32) -> Rect {
 }
 
 impl<F: Copy + Eq + Hash> Form<F> {
+    /// The time to lay out and paint at.
+    pub fn now(&self) -> std::time::Instant {
+        self.clock.unwrap_or_else(std::time::Instant::now)
+    }
+
     /// A control's value on a standard spring (slight overshoot) moving towards `target`
     /// (Tor ui-design §5.2). One seen for the first time is already at `target`.
     fn follow(&mut self, key: String, target: f32, now: std::time::Instant) -> f32 {
@@ -1128,6 +1487,7 @@ impl<F: Copy + Eq + Hash> Form<F> {
     /// hover fade): the window keeps repainting.
     pub fn animating(&self, now: std::time::Instant) -> bool {
         self.gliding
+            || self.revealing
             || self.busy_until.is_some_and(|t| now < t)
             || self.springs.iter().any(|(_, s)| s.animating(now))
             || self.hovers.iter().any(|(_, h)| h.animating(now))
@@ -1299,7 +1659,7 @@ impl<F: Copy + Eq + Hash> Form<F> {
                 };
             }
         }
-        for e in els.iter().rev() {
+        for e in hittable(els, x, y).rev() {
             match e {
                 El::Row(r, h, true) if r.contains(x, y) => return Hit::Do(*h),
                 El::Zone(r, h) if r.contains(x, y) => return Hit::Do(*h),
@@ -1434,6 +1794,7 @@ impl<F: Copy + Eq + Hash> Form<F> {
         pressed: Option<Hit<H, F>>,
         placeholder: &dyn Fn(F, &'static str) -> &'static str,
     ) {
+        self.revealing = false; // The page or its dialog says so again.
         let f = self.draw(els, t, dpi, m, hover, pressed, placeholder);
         let mut f = f;
         if let Some((r, at)) = self.highlight {
@@ -1511,7 +1872,7 @@ impl<F: Copy + Eq + Hash> Form<F> {
         apply_folds(&mut els, &|key, _| {
             folds.iter().find(|(k, _)| k == key).map_or(1.0, |(_, t)| *t)
         });
-        // Frames of the folds being drawn: (outer frame, clip, progress).
+        // Frames of the folds being drawn: (outer frame, clip, opacity).
         let mut fold_stack: Vec<(Frame, Rect, f32)> = Vec::new();
         let state = |h: H, possible: bool| {
             if !possible {
@@ -1531,13 +1892,17 @@ impl<F: Copy + Eq + Hash> Form<F> {
         for e in els {
             match e {
                 El::Zone(..) => {}
-                El::Fold(clip, _, _, k) => fold_stack.push((std::mem::take(&mut f), clip, k)),
+                El::Fold(clip, _, _, t) => fold_stack.push((std::mem::take(&mut f), clip, fold_alpha(t))),
+                El::Reveal(clip, k, moving) => {
+                    self.revealing |= moving;
+                    fold_stack.push((std::mem::take(&mut f), clip, k));
+                }
                 El::FoldEnd(_) => {
                     if let Some((outer, clip, k)) = fold_stack.pop() {
                         let mut inner = std::mem::replace(&mut f, outer);
-                        // Not drawn once closed; fades in at 1.35 × t (Tor ui-design §5.4).
+                        // Not drawn once closed.
                         if k > 0.001 {
-                            inner.fade((k * 1.35).min(1.0));
+                            inner.fade(k);
                             f.append_clipped(inner, clip);
                         }
                     }
@@ -1769,7 +2134,7 @@ impl<F: Copy + Eq + Hash> Form<F> {
     /// Element under (x, y) in a dialog (window coordinates); outside the dialog: Area.
     pub fn hit_fixed<H: Copy>(&self, els: &[El<H, F>], x: i32, y: i32, dpi: u32) -> Hit<H, F> {
         let grow = scale(4, dpi);
-        for e in els.iter().rev() {
+        for e in hittable(els, x, y).rev() {
             match e {
                 El::Input(r, f, _) if r.contains(x, y) => {
                     let masked = self.inputs.get(f).is_some_and(|t| t.masked);
@@ -1800,6 +2165,24 @@ impl<F: Copy + Eq + Hash> Form<F> {
         }
         Hit::Area
     }
+}
+
+/// The elements that can be under (x, y): of a message line on its way in or out
+/// ([`El::Reveal`]) only what is seen there.
+fn hittable<H, F>(els: &[El<H, F>], x: i32, y: i32) -> impl DoubleEndedIterator<Item = &El<H, F>> {
+    let mut seen = true;
+    let v: Vec<&El<H, F>> = els
+        .iter()
+        .filter(|e| {
+            match e {
+                El::Reveal(clip, ..) => seen = clip.contains(x, y),
+                El::FoldEnd(_) => seen = true,
+                _ => {}
+            }
+            seen
+        })
+        .collect();
+    v.into_iter()
 }
 
 /// A dialog box (doc §10): centred in the page, title, then the content laid out by the
@@ -1859,6 +2242,7 @@ impl<H, F> El<H, F> {
             | El::Zone(r, ..)
             | El::Chevron(r, ..)
             | El::Fold(r, ..)
+            | El::Reveal(r, ..)
             | El::Danger(r, ..) => mv(r),
             El::FoldEnd(y) => *y += dy,
             El::Dialog(_) | El::Clip(None) => {}
@@ -2183,6 +2567,14 @@ pub trait FormPage {
 
     fn page_release(&mut self) {
         self.form_mut().grab = None;
+    }
+
+    /// The pointer was taken away during a drag (`ControlCenter::capture_lost`): lets go
+    /// without completing anything. Not the same as [`FormPage::page_release`], where a page
+    /// may act on the finished drag; a page with a drag of its own drops it here. Returns
+    /// whether something was held.
+    fn page_cancel(&mut self) -> bool {
+        self.form_mut().grab.take().is_some()
     }
 
     fn page_blur(&mut self) -> bool {
@@ -3143,5 +3535,423 @@ mod tests {
         let half = nlm_fluent::color::lerp(rest, hov, 0.5);
         assert_eq!((x, y), (half, half));
         assert_eq!(fills(&mut f, ms(700), Some(2)), (rest, hov));
+    }
+
+    /// The reason of a failure comes from another program: control and invisible characters
+    /// are dropped, line breaks become spaces, and the length is bounded.
+    #[test]
+    fn a_reason_is_plain_and_bounded() {
+        assert_eq!(reason(" pipe\r\nbroken\u{202E}\u{1b}[31m\0 "), "pipe  broken[31m");
+        assert_eq!(reason(&"長".repeat(100_000)).chars().count(), 300);
+        assert_eq!(reason(""), "");
+    }
+
+    /// The reason stays until a read succeeds; an error not waited for is not noted.
+    #[test]
+    fn a_failed_read_stays_until_one_succeeds() {
+        let now = std::time::Instant::now();
+        let mut r = Reading::default();
+        r.fail("not asked", now);
+        assert!(r.error().is_none() && r.settled());
+        r.ask();
+        assert!(!r.settled() && !r.can_retry());
+        r.fail("pipe", now);
+        assert!(r.error() == Some("pipe") && r.can_retry() && !r.settled());
+        r.ask();
+        assert!(r.error() == Some("pipe") && !r.can_retry());
+        r.done(now);
+        assert!(r.error().is_none() && r.settled());
+    }
+
+    /// Any reason stays inside the page: it wraps, and the text ends left of the button.
+    #[test]
+    fn a_message_row_stays_inside_its_width() {
+        for dpi in [96, 144, 192] {
+            let m = ApproxMeasure { dpi };
+            for text in ["x".to_string(), "w".repeat(300), "長".repeat(300)] {
+                for label in [None, Some("重新讀取"), Some("Read again")] {
+                    let r = message_row(20, 40, scale(700, dpi), &text, label, dpi, &m);
+                    assert!(r.text.x == 20 && r.text.y > 40 && r.bottom >= r.text.bottom());
+                    assert!(r.text.right() <= 20 + scale(700, dpi));
+                    assert_eq!(r.lines > 1, m.text_width(&text, Font::Caption) > r.text.w);
+                    if label.is_some() {
+                        assert!(r.text.right() < r.button.x && r.button.right() <= 20 + scale(700, dpi));
+                        assert!(r.bottom >= r.button.bottom());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The failure of an operation goes with the next success the page asked for afterwards.
+    #[test]
+    fn a_failed_operation_stays_until_a_later_success() {
+        let now = std::time::Instant::now();
+        let mut f = Failure::default();
+        assert_eq!(f.text(Lang::Zh), None);
+        // A read already under way says nothing about an operation that failed since.
+        f.ask();
+        f.answered(Err("pi\u{202E}pe\r\nx".into()), now);
+        f.read(now);
+        assert_eq!(f.text(Lang::Zh).as_deref(), Some("操作失敗：pipe  x"));
+        assert_eq!(f.text(Lang::En).as_deref(), Some("The operation failed: pipe  x"));
+        assert_eq!(f.text(Lang::Ja).as_deref(), Some("操作に失敗しました：pipe  x"));
+        f.ask();
+        assert!(f.text(Lang::Zh).is_some(), "asked is not answered");
+        f.read(now);
+        assert_eq!(f.text(Lang::Zh), None);
+        // Another failure replaces it; a success or "refresh" clears it.
+        f.answered(Err("a".into()), now);
+        f.answered(Err("b".into()), now);
+        assert_eq!(f.text(Lang::Zh).as_deref(), Some("操作失敗：b"));
+        f.answered(Ok(()), now);
+        assert_eq!(f.text(Lang::Zh), None);
+        f.answered(Err("a".into()), now);
+        f.clear(now);
+        assert_eq!(f.text(Lang::Zh), None);
+    }
+
+    /// The line comes in over 0.22 s and goes the same way, from the moment the reason
+    /// changes; turned around half way it goes on from where it is; another reason takes the
+    /// place of the one shown at once.
+    #[test]
+    fn a_notice_comes_and_goes() {
+        ANIMATIONS.with(|a| a.set(true));
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut n = Notice::default();
+        assert_eq!((n.shown(t0), n.animating(t0)), (None, false));
+        n.set(None, t0);
+        assert!(n.shown(t0).is_none() && !n.animating(t0), "nothing to take away");
+        n.set(Some("a".into()), t0);
+        assert_eq!(
+            (n.shown(t0), n.shown(at(110)), n.shown(at(220))),
+            (Some(0.0), Some(0.5), Some(1.0))
+        );
+        assert!(n.animating(at(219)) && !n.animating(at(220)));
+        // Said again, or something else: no replay.
+        n.set(Some("a".into()), at(300));
+        n.set(Some("b".into()), at(300));
+        assert_eq!(
+            (n.shown(at(300)), n.last(), n.animating(at(300))),
+            (Some(1.0), "b", false)
+        );
+        // Away: the text stays until it is gone.
+        n.set(None, at(1000));
+        assert_eq!((n.shown(at(1000)), n.shown(at(1110))), (Some(1.0), Some(0.5)));
+        assert_eq!((n.why(), n.last()), (None, "b"));
+        // Back half way, and away again.
+        n.set(Some("b".into()), at(1110));
+        assert_eq!(n.shown(at(1110)), Some(0.5));
+        assert!(n.shown(at(1200)) > Some(0.5));
+        let k = n.shown(at(1200));
+        n.set(None, at(1200));
+        assert_eq!(n.shown(at(1200)), k);
+        assert_eq!((n.shown(at(1420)), n.animating(at(1420))), (None, false));
+        // Without the system's animations it is there, and gone, at once.
+        ANIMATIONS.with(|a| a.set(false));
+        n.set(Some("c".into()), at(2000));
+        assert_eq!((n.shown(at(2000)), n.animating(at(2000))), (Some(1.0), false));
+        n.set(None, at(2001));
+        assert_eq!((n.shown(at(2001)), n.animating(at(2001))), (None, false));
+    }
+
+    /// Of a line on its way, what is not seen cannot be clicked, and what it covers can.
+    #[test]
+    fn only_the_seen_part_of_a_notice_is_clicked() {
+        let els = |k: f32| {
+            vec![
+                El::<u8, u8>::Button(Rect::new(0, 200, 100, 30), 1, "below".into(), false, true),
+                El::Reveal(Rect::new(0, 200, 100, 10), k, true),
+                El::Subtle(Rect::new(0, 195, 100, 28), 2, "again".into(), true),
+                El::FoldEnd(210),
+                El::Button(Rect::new(0, 240, 100, 30), 3, "after".into(), false, true),
+            ]
+        };
+        let (f, panel) = (Form::<u8>::default(), Rect::new(0, 0, 800, 600));
+        for (y, want) in [
+            (196, Hit::Area),
+            (205, Hit::Do(2)),
+            (215, Hit::Do(1)),
+            (245, Hit::Do(3)),
+        ] {
+            assert_eq!(f.hit(&els(0.5), 50, y, panel, 96, 600), want, "{y}");
+            assert_eq!(f.hit_fixed(&els(0.5), 50, y, 96), want, "{y}");
+        }
+    }
+}
+
+/// What a page with message lines ([`Notice`]) keeps to, checked on the real pages.
+#[cfg(test)]
+pub(crate) mod notice_checks {
+    use super::*;
+    use nlm_fluent::frame::{ApproxMeasure, Op};
+    use nlm_fluent::theme::{Accent, Theme};
+    use std::time::{Duration, Instant};
+
+    type Els<P> = Vec<El<<P as FormPage>::H, <P as FormPage>::F>>;
+
+    /// The dialog when one is open, else the page.
+    fn els<P: FormPage>(p: &P, panel: Rect, dpi: u32) -> Els<P> {
+        let m = ApproxMeasure { dpi };
+        p.modal(panel, dpi, &m).unwrap_or_else(|| p.build(panel, dpi, &m).0)
+    }
+
+    fn top<H, F>(e: &El<H, F>) -> Option<i32> {
+        match e {
+            El::Card(r)
+            | El::Text(r, ..)
+            | El::Para(r, ..)
+            | El::Button(r, ..)
+            | El::Subtle(r, ..)
+            | El::Icon(r, ..)
+            | El::Admin(r, ..)
+            | El::Confirm(r, ..)
+            | El::Toggle(r, ..)
+            | El::Input(r, ..)
+            | El::Dialog(r)
+            | El::Seam(r)
+            | El::Row(r, ..)
+            | El::Glyph(r, ..) => Some(r.y),
+            _ => None,
+        }
+    }
+
+    /// Where everything but the lines is, and the page's (or dialog's) height; what follows a
+    /// line must begin below what is seen of it.
+    fn rest<P: FormPage>(p: &P, panel: Rect, dpi: u32) -> Vec<i32> {
+        let (mut out, mut line, mut floor) = (Vec::new(), None, i32::MIN);
+        for e in &els(p, panel, dpi) {
+            match e {
+                El::Reveal(clip, ..) => {
+                    assert!(clip.y >= floor, "one line over another");
+                    assert!(clip.x >= panel.x && clip.right() <= panel.right());
+                    line = Some(*clip);
+                }
+                El::FoldEnd(_) if line.is_some() => floor = line.take().unwrap().bottom(),
+                _ if line.is_some() => {}
+                e => {
+                    let Some(y) = top(e) else { continue };
+                    assert!(y >= floor, "content at {y} over a line down to {floor}");
+                    out.push(y);
+                    if let El::Dialog(r) = e {
+                        out.push(r.h);
+                    }
+                }
+            }
+        }
+        if p.modal(panel, dpi, &ApproxMeasure { dpi }).is_none() {
+            out.push(p.build(panel, dpi, &ApproxMeasure { dpi }).1);
+        }
+        out
+    }
+
+    /// Every control that is drawn as usable is hit where it is laid out.
+    fn controls_answer<P: FormPage>(p: &P, panel: Rect, dpi: u32) {
+        let m = ApproxMeasure { dpi };
+        let (mut line, mut tries) = (false, 0);
+        let all = els(p, panel, dpi);
+        for e in &all {
+            match e {
+                El::Reveal(..) => line = true,
+                El::FoldEnd(_) => line = false,
+                El::Button(r, h, _, _, true)
+                | El::Subtle(r, h, _, true)
+                | El::Icon(r, h, _, _, true)
+                | El::Confirm(r, h, _, _, true)
+                | El::Toggle(r, h, _, true)
+                    if !line =>
+                {
+                    let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+                    // Building a page for each is slow: only some go the whole way.
+                    if tries < 3 {
+                        assert_eq!(p.page_hit(x, y, panel, dpi, &m), Some(Hit::Do(*h)));
+                    }
+                    tries += 1;
+                    assert_eq!(p.form().hit_fixed(&all, x, y, dpi), Hit::Do(*h));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Paints the page; the opacity of the text that contains `what`, if drawn.
+    fn painted<P: FormPage>(p: &mut P, panel: Rect, dpi: u32, what: &str) -> Option<f32> {
+        let t = Theme::new(true, Accent::default());
+        let mut f = Frame::default();
+        p.page_paint(&mut f, panel, dpi, &t, &ApproxMeasure { dpi }, None, None);
+        let mut found = f.ops.iter().filter_map(|o| match o {
+            Op::Text(x) if x.text.contains(what) => Some(x.alpha),
+            _ => None,
+        });
+        found.next_back()
+    }
+
+    /// `make`: a page (or its open dialog) without the line; `fail` and `over` make it come
+    /// and go, `fail` with the reason given; `reload`: the button in it, if any.
+    pub(crate) fn check<P: FormPage>(
+        make: impl Fn() -> P,
+        fail: impl Fn(&mut P, &str),
+        over: impl Fn(&mut P),
+        reload: Option<P::H>,
+    ) {
+        ANIMATIONS.with(|a| a.set(true));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        for (dpi, words) in [(96, 1), (96, 75), (144, 75), (192, 75)] {
+            let m = ApproxMeasure { dpi };
+            let panel = Rect::new(scale(195, dpi), 0, scale(945, dpi), scale(4000, dpi));
+            let why = "zzz ".repeat(words);
+            ANIMATIONS.with(|a| a.set(false)); // Lines there from the start do not move.
+            let mut p = make();
+            ANIMATIONS.with(|a| a.set(true));
+            let set = |p: &mut P, ms: u64| p.form_mut().clock = Some(at(ms));
+            // Where the button is hit, over the whole width of the page's right part.
+            let clicks = |p: &P| -> usize {
+                let all = els(p, panel, dpi);
+                let button = all.iter().find_map(|e| match e {
+                    El::Subtle(r, h, ..) if Some(*h) == reload => Some(*r),
+                    _ => None,
+                });
+                let Some(b) = button else { return 0 };
+                let x = b.x + b.w / 2;
+                let hit = |y: &i32| Some(p.form().hit_fixed(&all, x, *y, dpi)) == reload.map(Hit::Do);
+                let rows: Vec<i32> = (b.y - b.h..b.bottom() + b.h).filter(hit).collect();
+                // The page's own hit test says the same at both ends.
+                let whole = |y: i32| p.page_hit(x, y, panel, dpi, &m) == reload.map(Hit::Do);
+                if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+                    assert!(whole(*first) && whole(*last) && !whole(first - 1) && !whole(last + 1));
+                } else {
+                    assert!(!whole(b.y + b.h / 2));
+                }
+                rows.len()
+            };
+            set(&mut p, 0);
+            assert_eq!(painted(&mut p, panel, dpi, "zzz"), None);
+            let before = rest(&p, panel, dpi);
+
+            // In: from where everything was, all the way without a step back.
+            fail(&mut p, &why);
+            let alike = rest(&p, panel, dpi).len() == before.len();
+            if alike {
+                assert_eq!(rest(&p, panel, dpi), before, "no jump at the start");
+            }
+            assert_eq!(clicks(&p), 0, "nothing of it is seen yet");
+            let run = |p: &mut P, from: u64| -> Vec<Vec<i32>> {
+                (0..=11)
+                    .map(|i| {
+                        set(p, from + i * 20);
+                        controls_answer(p, panel, dpi);
+                        rest(p, panel, dpi)
+                    })
+                    .collect()
+            };
+            let one_way = |steps: &[Vec<i32>]| {
+                let (a, b) = (&steps[0], &steps[steps.len() - 1]);
+                assert_ne!(a, b, "it moves");
+                for w in steps.windows(2) {
+                    assert_eq!(w[0].len(), a.len());
+                    for i in 0..a.len() {
+                        let step = (w[1][i] - w[0][i]) * (b[i] - a[i]).signum();
+                        assert!(step >= 0, "a step back: {} → {}", w[0][i], w[1][i]);
+                        // The curve is at most 28 % of the way in 20 ms.
+                        let most = (b[i] - a[i]).abs() * 28 / 100 + 3;
+                        assert!(step <= most, "a jump: {} → {}", w[0][i], w[1][i]);
+                    }
+                }
+            };
+            set(&mut p, 0);
+            assert_eq!(painted(&mut p, panel, dpi, "zzz"), None, "not drawn at 0");
+            assert!(p.form().animating(at(0)), "the window goes on painting");
+            one_way(&run(&mut p, 0));
+            set(&mut p, 80);
+            let a = painted(&mut p, panel, dpi, "zzz").unwrap();
+            assert!(a > 0.0 && a < 1.0, "{a}");
+            assert!(p.form().animating(at(80)));
+            if reload.is_some() {
+                set(&mut p, 80);
+                let part = clicks(&p);
+                set(&mut p, 220);
+                let whole = clicks(&p);
+                assert_eq!((part < whole, whole as i32), (true, scale(m::FLAT_BUTTON_H, dpi)));
+            }
+            set(&mut p, 220);
+            assert_eq!(painted(&mut p, panel, dpi, "zzz"), Some(1.0));
+            assert!(!p.form().animating(at(1000)), "still once it is there");
+            let there = rest(&p, panel, dpi);
+
+            // Failed again, for the same and for another reason: no replay.
+            set(&mut p, 1000);
+            fail(&mut p, &why);
+            assert_eq!(rest(&p, panel, dpi), there);
+            painted(&mut p, panel, dpi, "zzz");
+            assert!(!p.form().animating(at(1000)));
+            fail(&mut p, "yyy");
+            assert_eq!(painted(&mut p, panel, dpi, "yyy"), Some(1.0));
+            assert_eq!(painted(&mut p, panel, dpi, "zzz"), None);
+            assert!(!p.form().animating(at(1000)));
+            fail(&mut p, &why);
+
+            // Out: from where it is, the button dead, down to nothing.
+            set(&mut p, 2000);
+            over(&mut p);
+            painted(&mut p, panel, dpi, "zzz");
+            assert!(p.form().animating(at(2000)));
+            let steps = run(&mut p, 2000);
+            one_way(&steps);
+            if alike {
+                assert_eq!((&steps[0], &steps[11]), (&there, &before));
+            }
+            for ms in [2000, 2010, 2060, 2110, 2160, 2210, 2220] {
+                set(&mut p, ms);
+                assert_eq!(clicks(&p), 0, "at {ms}");
+            }
+            set(&mut p, 2110);
+            let a = painted(&mut p, panel, dpi, "zzz").unwrap();
+            assert!(a > 0.0 && a < 1.0, "{a}");
+
+            // Turned around half way: on from there, both ways.
+            let half = rest(&p, panel, dpi);
+            fail(&mut p, &why);
+            assert_eq!(rest(&p, panel, dpi).last(), half.last());
+            if alike {
+                assert_eq!(rest(&p, panel, dpi), half);
+            }
+            set(&mut p, 2200);
+            let most = rest(&p, panel, dpi);
+            assert_ne!(most.last(), half.last());
+            over(&mut p);
+            assert_eq!(rest(&p, panel, dpi).last(), most.last());
+            set(&mut p, 2420);
+            assert_eq!(painted(&mut p, panel, dpi, "zzz"), None);
+            // A switch of the page first shown meanwhile may take a little longer.
+            assert!(!p.form().revealing, "nothing left to paint");
+            assert!(!p.form().animating(at(2990)), "nothing left to paint");
+
+            // It failed while the page was not shown: there when the page opens.
+            set(&mut p, 3000);
+            fail(&mut p, &why);
+            set(&mut p, 9000);
+            assert_eq!(painted(&mut p, panel, dpi, "zzz"), Some(1.0));
+            assert!(!p.form().animating(at(9000)));
+            set(&mut p, 9500);
+            over(&mut p);
+            set(&mut p, 19_000);
+            assert_eq!(painted(&mut p, panel, dpi, "zzz"), None);
+            assert!(!p.form().animating(at(19_000)));
+
+            // Without the system's animations: there and gone at once.
+            ANIMATIONS.with(|a| a.set(false));
+            fail(&mut p, &why);
+            assert_eq!(painted(&mut p, panel, dpi, "zzz"), Some(1.0));
+            if alike {
+                assert_eq!(rest(&p, panel, dpi), there);
+            }
+            assert!(!p.form().animating(at(19_000)));
+            over(&mut p);
+            assert_eq!(painted(&mut p, panel, dpi, "zzz"), None);
+            assert!(!p.form().animating(at(19_000)));
+            ANIMATIONS.with(|a| a.set(true));
+        }
     }
 }

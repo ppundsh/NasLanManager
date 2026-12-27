@@ -1081,7 +1081,7 @@ mod tests {
 
     #[test]
     fn public_key_forms() {
-        let key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        let key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"; // gitleaks:allow (minisign public key)
         let file = format!("untrusted comment: minisign public key: 1234\n{key}\n");
         assert_eq!(normalize_public_key(&file).as_deref(), Some(key));
         assert_eq!(normalize_public_key(&b64(&file)).as_deref(), Some(key));
@@ -1165,7 +1165,7 @@ mod tests {
         let stmt = approval_statement("2.0.2", &hex(&sha256(b"installer")));
         for (armored, digest, sig) in [
             (PGP_PRIMARY_SHA512, "ad6d605a5e7ab4440317bd5e5d6f32f2272bd96684e5d47353d9cb41c988d85dca18ab23573669e86b9dd3f0bbeb9dde244cfd172c2feab05307a905b2a28462", "5fe22789729e2ec0451f5636fb459477df9799709dace6f44f84db9df7f0d6e7e35e23fedae6e9ac309e90239412d4ccd3aaf5b099b71115f18364e515da1703"),
-            (PGP_SUBKEY, "7b9b22e1b66082539ba8e009421490cbda0a1a43568b65ecd02c7ea6a4184e0135a92a90437b7ad5f6044eec0bfe9ba82a2556a3a21be11b1c91f2d8036ddf20", "f8e646cf7e8b0fba58acd5e5e016366084a5e3a4d7fc512555feba0f201483eadc73dc07e9d6b69dab12fbad253cb8d9e472401b001a0737e6d2e2fd172ef202"),
+            (PGP_SUBKEY, "7b9b22e1b66082539ba8e009421490cbda0a1a43568b65ecd02c7ea6a4184e0135a92a90437b7ad5f6044eec0bfe9ba82a2556a3a21be11b1c91f2d8036ddf20", "f8e646cf7e8b0fba58acd5e5e016366084a5e3a4d7fc512555feba0f201483eadc73dc07e9d6b69dab12fbad253cb8d9e472401b001a0737e6d2e2fd172ef202"), // gitleaks:allow (digest and signature of a test vector, both public)
             (PGP_PRIMARY_SHA256, "ec417505556c5565292e656421f78eac274b32520da69903a75dd6c6d5b739bf", "ae9744182c81dc06b8461ff4c43d9581926db6cf55c39bbc8184edfeb5784bc20a9e9e70c0936d337499342e402660ca853d39766bcccbac0ab9c6c41cb3aa00"),
         ] {
             assert!(is_openpgp_approval(armored));

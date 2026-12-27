@@ -1,0 +1,12 @@
+# The installer runs elevated from the downloads folder, where anyone may have put a DLL:
+#   crt-static               no VCRUNTIME140.dll / api-ms-win-crt-*.dll to look up at all
+#   /DEPENDENTLOADFLAG:0x800 the loader takes the DLLs named in the import table from System32
+#                            (LOAD_LIBRARY_SEARCH_SYSTEM32), not from the program's folder
+# The flag does not cover a function that such a DLL forwards to another DLL (advapi32
+# SystemFunction036 -> CRYPTBASE.dll): the program's folder is still searched for that one. Of
+# the programs only the installer is free of such imports; the others are protected by the
+# permissions of the install folder.
+# scripts/build-installer.ps1 checks the finished files. RUSTFLAGS replaces this list;
+# CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS adds to it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]

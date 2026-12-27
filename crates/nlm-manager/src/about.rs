@@ -2,10 +2,10 @@
 //! (the service checks the release's minisign signature and maintainer approval against keys
 //! built into the program; the installer starts through UAC).
 
-use crate::bridge::{ConfigChange, UiCommand, UiEvent};
+use crate::bridge::{Asked, ConfigChange, Origin, UiCommand, UiEvent};
 use crate::form::{
-    begin_card, begin_dialog, bw, card_header, end_card, end_dialog, fold_begin, fold_end, header_mid, seam, El, Form,
-    FormPage, Tone,
+    begin_card, begin_dialog, bw, card_header, end_card, end_dialog, fold_begin, fold_end, header_mid, read_error_row,
+    seam, El, Form, FormPage, Reading, Tone,
 };
 use crate::text::{tr, Lang};
 use nlm_core::update::{UpdateConfig, UpdateInfo};
@@ -18,6 +18,8 @@ pub enum AboutField {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AboutHit {
+    /// Read the settings again (after a failed read).
+    Reload,
     Daily,
     Check,
     Install,
@@ -54,6 +56,8 @@ pub struct AboutPage {
     installing: bool,
     installed: Option<Result<String, String>>,
     busy: bool,
+    /// Reading the settings: what saves them waits for it.
+    reading: Reading,
     result: Option<Result<Vec<String>, String>>,
     pub connected: bool,
     pub cmds: Vec<UiCommand>,
@@ -86,6 +90,7 @@ impl AboutPage {
             installing: false,
             installed: None,
             busy: false,
+            reading: Reading::default(),
             result: None,
             connected: false,
             cmds: Vec::new(),
@@ -96,6 +101,7 @@ impl AboutPage {
     }
 
     pub fn load(&mut self) {
+        self.reading.ask();
         self.cmds.push(UiCommand::LoadUpdates);
     }
 
@@ -103,17 +109,14 @@ impl AboutPage {
         UpdateConfig { daily: self.daily }
     }
 
-    fn dirty(&self) -> bool {
-        self.saved.as_ref().is_some_and(|s| *s != self.current())
-    }
-
     pub fn apply(&mut self, ev: UiEvent) {
         match ev {
             UiEvent::Updates(c) => {
-                if !self.dirty() {
+                if !self.busy {
                     self.daily = c.daily;
                 }
                 self.saved = Some(c);
+                self.reading.done(self.form.now());
             }
             UiEvent::UpdateChecked(r) => {
                 self.checking = false;
@@ -123,15 +126,18 @@ impl AboutPage {
                 self.installing = false;
                 self.installed = Some(r);
             }
-            UiEvent::NetworkApplied(r) if self.busy => {
+            UiEvent::NetworkApplied(o, r) if o == Origin::About && self.busy => {
                 self.busy = false;
+                // Not saved: the switch goes back to what the service has.
+                if let (Err(_), Some(s)) = (&r, &self.saved) {
+                    self.daily = s.daily;
+                }
                 self.result = Some(r);
                 self.load();
             }
-            UiEvent::Error(e) if self.busy => {
-                self.busy = false;
-                self.result = Some(Err(e));
-            }
+            // Only what this page shows ends with an error: reading its settings. A save and
+            // the rest have an answer of their own on every path (this never ends them).
+            UiEvent::Error(Asked::Updates, e) => self.reading.fail(&e, self.form.now()),
             _ => {}
         }
     }
@@ -155,6 +161,11 @@ impl FormPage for AboutPage {
 
     fn click(&mut self, h: AboutHit) {
         match h {
+            AboutHit::Reload => {
+                if self.reading.can_retry() {
+                    self.load();
+                }
+            }
             AboutHit::ToggleSbom => self.sbom_open = !self.sbom_open,
             AboutHit::ExportSbom => self.exported = Some(export_sbom()),
             AboutHit::ReleaseNotes => {
@@ -174,18 +185,21 @@ impl FormPage for AboutPage {
                 nlm_core::update::REPO
             ))),
             // A switch is saved right away (Windows settings style).
+            // Only from a setting that is up to date; otherwise it does not move either.
+            AboutHit::Daily if self.busy || self.saved.is_none() || !self.reading.settled() => {}
             AboutHit::Daily => {
                 self.daily = !self.daily;
                 let c = self.current();
                 match c.issue() {
                     Some(e) => self.result = Some(Err(e.into())),
-                    None if !self.busy => {
+                    None => {
                         self.busy = true;
                         self.result = None;
-                        self.cmds
-                            .push(UiCommand::ApplyConfig(Box::new(ConfigChange::Updates(c))));
+                        self.cmds.push(UiCommand::ApplyConfig(
+                            Origin::About,
+                            Box::new(ConfigChange::Updates(c)),
+                        ));
                     }
-                    None => {}
                 }
             }
             AboutHit::Check => {
@@ -210,7 +224,12 @@ impl FormPage for AboutPage {
         let gap = s(m::CARD_GAP);
         let on = self.connected && self.saved.is_some();
         let mut v = Vec::new();
-        let y = s(m::FIRST_CARD_Y);
+        let mut y = s(m::FIRST_CARD_Y);
+        let failed = self.reading.error().is_some();
+        let now = self.form.now();
+        let state = (&self.reading, self.connected);
+        y = read_error_row(&mut v, (x, y, cw), state, AboutHit::Reload, l, now, dpi, ms);
+        y += self.reading.notice.part(gap, now);
 
         // ---- 1. Program updates (doc §7.6): version, the daily switch, state, flat buttons.
         let ci = begin_card(&mut v, x, y, cw);
@@ -236,12 +255,15 @@ impl FormPage for AboutPage {
             Font::Body,
             Tone::Primary,
         ));
-        v.push(El::Toggle(
-            Rect::new(x + cw - s(30) - s(40), ry + s(5), s(40), s(20)),
-            AboutHit::Daily,
-            self.daily,
-            on,
-        ));
+        // Never read: no switch, rather than one at its default.
+        if !failed || self.saved.is_some() {
+            v.push(El::Toggle(
+                Rect::new(x + cw - s(30) - s(40), ry + s(5), s(40), s(20)),
+                AboutHit::Daily,
+                self.daily,
+                on && !failed,
+            ));
+        }
         ry += s(34);
         let signed = nlm_core::update::signing_configured();
         let (text, tone) = self.update_state(signed);
@@ -701,8 +723,9 @@ impl AboutPage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::bridge::Asked;
 
     #[test]
     fn sbom_expands_and_exports() {
@@ -816,6 +839,261 @@ mod tests {
             .iter()
             .any(|e| matches!(e, El::Subtle(_, AboutHit::Install, _, false))));
         p.click(AboutHit::Daily);
-        assert!(matches!(p.cmds.last(), Some(UiCommand::ApplyConfig(_))));
+        assert!(matches!(p.cmds.last(), Some(UiCommand::ApplyConfig(..))));
+    }
+
+    /// The settings read and a save under way.
+    /// Whether `p` is waiting for the answer to a save (for the control center's tests).
+    pub(crate) fn is_saving(p: &AboutPage) -> bool {
+        p.busy
+    }
+
+    pub(crate) fn saving() -> AboutPage {
+        let mut p = AboutPage::new(Lang::Zh);
+        p.connected = true;
+        p.apply(UiEvent::Updates(UpdateConfig { daily: true }));
+        p.click(AboutHit::Daily);
+        assert!(p.busy);
+        p
+    }
+
+    /// S10: another page's answer to its save is not this page's.
+    #[test]
+    fn another_pages_answer_is_not_this_pages() {
+        let mut p = saving();
+        for other in Origin::ALL.into_iter().filter(|o| *o != Origin::About) {
+            p.apply(UiEvent::NetworkApplied(other, Err("another page".into())));
+        }
+        assert!(p.busy && p.result.is_none());
+        p.apply(UiEvent::NetworkApplied(Origin::About, Err("已取消".into())));
+        assert!(!p.busy);
+        assert_eq!(p.result, Some(Err("已取消".into())));
+    }
+
+    /// I5: every save ends with its own answer, so an error arriving meanwhile is another
+    /// request's: the page goes on saving and then shows what its save answered.
+    #[test]
+    fn an_error_is_not_the_answer_to_a_save() {
+        let m = nlm_fluent::frame::ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(220, 0, 920, 700);
+        let mut p = saving();
+        for kind in Asked::ALL {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert!(p.busy && p.result.is_none());
+        let t = texts(&p.build(panel, 96, &m).0);
+        assert!(
+            t.iter().any(|x| x == "儲存中…") && !t.iter().any(|x| x.contains("pipe")),
+            "{t:?}"
+        );
+        p.apply(UiEvent::NetworkApplied(Origin::About, Err("已取消".into())));
+        assert!(!p.busy);
+        assert!(texts(&p.build(panel, 96, &m).0).iter().any(|x| x == "已取消"));
+    }
+
+    /// Checking for an update and installing one are answered by their own events, a
+    /// failure included: an error of another request does not end the wait, their answer
+    /// does and its reason is shown.
+    #[test]
+    fn a_check_and_an_install_end_with_their_own_answers() {
+        let m = nlm_fluent::frame::ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(220, 0, 920, 700);
+        let mut p = AboutPage::new(Lang::Zh);
+        p.connected = true;
+        p.apply(UiEvent::Updates(UpdateConfig { daily: true }));
+        p.click(AboutHit::Check);
+        for kind in Asked::ALL {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert!(p.checking);
+        let t = texts(&p.build(panel, 96, &m).0);
+        assert!(
+            t.iter().any(|x| x == "檢查中…") && !t.iter().any(|x| x.contains("pipe")),
+            "{t:?}"
+        );
+        p.apply(UiEvent::UpdateChecked(Err("no network".into())));
+        assert!(!p.checking);
+        assert!(texts(&p.build(panel, 96, &m).0).iter().any(|x| x == "no network"));
+        p.click(AboutHit::Install);
+        for kind in Asked::ALL {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert!(p.installing && p.installed.is_none());
+        p.apply(UiEvent::UpdateInstalled(Err("signature mismatch".into())));
+        assert!(!p.installing);
+        assert!(texts(&p.build(panel, 96, &m).0)
+            .iter()
+            .any(|x| x == "signature mismatch"));
+    }
+
+    /// A failed read is said so with "read again"; what saves settings is greyed and does
+    /// nothing until a read succeeds, and no default is shown as if it had been read.
+    #[test]
+    fn a_failed_read_is_shown_and_can_be_retried() {
+        let m = nlm_fluent::frame::ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 700);
+        let texts = |els: &[El<AboutHit, AboutField>]| -> Vec<String> {
+            els.iter()
+                .filter_map(|e| match e {
+                    El::Text(_, t, ..) | El::Para(_, t, ..) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let retry = |els: &[El<AboutHit, AboutField>]| {
+            els.iter().find_map(|e| match e {
+                El::Subtle(r, AboutHit::Reload, label, on) => Some((*r, label.clone(), *on)),
+                _ => None,
+            })
+        };
+        // The enabled state of everything that saves.
+        let saving = |els: &[El<AboutHit, AboutField>]| -> Vec<bool> {
+            els.iter()
+                .filter_map(|e| match e {
+                    El::Toggle(_, AboutHit::Daily, _, on) => Some(*on),
+                    _ => None,
+                })
+                .collect()
+        };
+        let loads = |p: &AboutPage| p.cmds.iter().filter(|c| **c == UiCommand::LoadUpdates).count();
+        let saves = |p: &AboutPage| p.cmds.iter().any(|c| matches!(c, UiCommand::ApplyConfig(..)));
+        for (lang, want, button) in [
+            (Lang::Zh, "無法讀取：pipe", "重新讀取"),
+            (Lang::En, "Cannot read: pipe", "Read again"),
+            (Lang::Ja, "読み取れません：pipe", "再読み込み"),
+        ] {
+            // The very first read fails.
+            let mut p = AboutPage::new(lang);
+            p.connected = true;
+            p.load();
+            p.apply(UiEvent::Error(Asked::Updates, "pi\u{202E}pe".into()));
+            let els = p.build(panel, 96, &m).0;
+            let shown = texts(&els);
+            assert!(shown.iter().any(|t| t == want), "{shown:?}");
+            assert!(!shown.iter().any(|t| t == tr(lang, "載入中…", "Loading…")));
+            let (r, label, on) = retry(&els).expect("a retry button");
+            assert!((label.as_str(), on) == (button, true));
+            assert!(
+                !els.iter().any(|e| matches!(e, El::Toggle(..))),
+                "no default on a switch"
+            );
+
+            p.click(AboutHit::Daily);
+            assert!(!saves(&p) && p.modal(panel, 96, &m).is_none());
+            assert_eq!(
+                p.page_hit(r.x + 3, r.y + 3, panel, 96, &m),
+                Some(crate::form::Hit::Do(AboutHit::Reload))
+            );
+            p.click(AboutHit::Reload);
+            p.click(AboutHit::Reload);
+            assert_eq!(loads(&p), 2, "one read at a time");
+            // The message stays until the answer; the button waits.
+            let els = p.build(panel, 96, &m).0;
+            assert!(texts(&els).iter().any(|t| t == want) && !retry(&els).unwrap().2);
+            p.apply(UiEvent::Updates(UpdateConfig { daily: true }));
+            let els = p.build(panel, 96, &m).0;
+            assert!(!texts(&els).iter().any(|t| t == want) && retry(&els).is_none());
+            assert!(!saving(&els).is_empty() && saving(&els).iter().all(|on| *on));
+            // Being read again: the same look, but nothing is saved from the old copy.
+            p.load();
+            assert!(saving(&p.build(panel, 96, &m).0).iter().all(|on| *on));
+            p.click(AboutHit::Daily);
+            assert!(!saves(&p) && p.modal(panel, 96, &m).is_none());
+            // That read fails: what was read stays, what would save it is greyed.
+            p.apply(UiEvent::Error(Asked::Updates, "pipe".into()));
+            let els = p.build(panel, 96, &m).0;
+            assert!(retry(&els).unwrap().2);
+            assert!(!saving(&els).is_empty() && saving(&els).iter().all(|on| !*on));
+            p.click(AboutHit::Daily);
+            assert!(!saves(&p) && p.modal(panel, 96, &m).is_none());
+            // Not connected: "read again" cannot be used.
+            p.connected = false;
+            assert!(!retry(&p.build(panel, 96, &m).0).unwrap().2);
+        }
+    }
+
+    /// A read that fails while a save is under way is noted, and the save goes on.
+    #[test]
+    fn a_failed_read_does_not_end_a_save() {
+        let mut p = saving();
+        p.load();
+        p.apply(UiEvent::Error(Asked::Updates, "pipe".into()));
+        assert!(p.busy && p.result.is_none());
+        assert_eq!(p.reading.error(), Some("pipe"));
+        p.apply(UiEvent::NetworkApplied(Origin::About, Err("no".into())));
+        assert!(!p.busy && p.result == Some(Err("no".into())));
+    }
+
+    /// Another page's failed read is not shown here.
+    #[test]
+    fn only_its_own_failed_read_is_shown() {
+        let mut p = AboutPage::new(Lang::Zh);
+        p.connected = true;
+        p.load();
+        for kind in Asked::ALL.into_iter().filter(|k| *k != Asked::Updates) {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert_eq!(p.reading.error(), None);
+        p.apply(UiEvent::Error(Asked::Updates, "pipe".into()));
+        assert_eq!(p.reading.error(), Some("pipe"));
+    }
+
+    /// A save that fails leaves the switch at what the service has, also when the read after
+    /// it fails; a click while saving does not move it.
+    #[test]
+    fn the_switch_goes_back_when_a_save_fails() {
+        let m = nlm_fluent::frame::ApproxMeasure { dpi: 96 };
+        let shown = |p: &AboutPage| {
+            let els = p.build(Rect::new(195, 0, 945, 700), 96, &m).0;
+            els.iter().find_map(|e| match e {
+                El::Toggle(_, AboutHit::Daily, on, _) => Some(*on),
+                _ => None,
+            })
+        };
+        let mut p = AboutPage::new(Lang::Zh);
+        p.connected = true;
+        p.apply(UiEvent::Updates(UpdateConfig { daily: true }));
+        p.click(AboutHit::Daily);
+        assert_eq!(shown(&p), Some(false));
+        p.click(AboutHit::Daily);
+        assert_eq!((shown(&p), p.cmds.len()), (Some(false), 1), "one save at a time");
+        p.apply(UiEvent::NetworkApplied(Origin::About, Err("no".into())));
+        assert_eq!(shown(&p), Some(true));
+        p.apply(UiEvent::Error(Asked::Updates, "pipe".into()));
+        assert_eq!(shown(&p), Some(true));
+        p.click(AboutHit::Reload);
+        p.apply(UiEvent::Updates(UpdateConfig { daily: true }));
+        p.click(AboutHit::Daily);
+        // Saved: as changed, before and after it is read again.
+        p.apply(UiEvent::NetworkApplied(Origin::About, Ok(Vec::new())));
+        assert_eq!(shown(&p), Some(false));
+        p.apply(UiEvent::Updates(UpdateConfig { daily: false }));
+        assert_eq!(shown(&p), Some(false));
+    }
+
+    /// The line of a failed read slides in and out, whether or not the page was read before.
+    #[test]
+    fn the_message_of_a_failed_read_slides() {
+        for read in [true, false] {
+            crate::form::notice_checks::check(
+                || {
+                    let mut p = AboutPage::new(Lang::Zh);
+                    p.connected = true;
+                    if read {
+                        p.apply(UiEvent::Updates(UpdateConfig { daily: true }));
+                    }
+                    p
+                },
+                |p, why| {
+                    p.load();
+                    p.apply(UiEvent::Error(Asked::Updates, why.into()));
+                },
+                |p| {
+                    p.load();
+                    p.apply(UiEvent::Updates(UpdateConfig { daily: true }));
+                },
+                Some(AboutHit::Reload),
+            );
+        }
     }
 }

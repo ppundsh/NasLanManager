@@ -4,15 +4,19 @@
 //! (voltages; load and charge) with statistics for 1 h – 1 year, instant commands, every NUT
 //! variable, and the NUT connection and shutdown settings (applied through UAC).
 
-use crate::bridge::{ConfigChange, UiCommand, UiEvent, UpsView};
+use crate::bridge::{Asked, ConfigChange, Operation, Origin, UiCommand, UiEvent, UpsView};
+pub(crate) use crate::form::line_count;
 use crate::form::{
     begin_card, begin_dialog, bounds, bw, card_header, chart_probe, donut, duration, end_card, end_dialog, event_icons,
-    event_markers, field_row, fold_begin, fold_end, header_mid, row_label, seam, time_chart, value_rows, Built, El,
-    Form, FormPage, Series, Tone,
+    event_markers, failure_row, field_row, fold_begin, fold_end, header_mid, notice_row, row_label, seam, time_chart,
+    value_rows, Built, El, Failure, Form, FormPage, Notice, Series, Tone,
 };
 use crate::inbox::{civil, full_time};
 use crate::text::{tr, Lang};
-use nlm_core::ups::{ShutdownPolicy, StopAction, UpsConfig, UpsLink, UpsSample, UpsStats, UpsStatus, UpsValues};
+use nlm_core::ups::{
+    CountdownReason, ShutdownNumber, ShutdownPolicy, StopAction, UpsConfig, UpsLink, UpsSample, UpsStats, UpsStatus,
+    UpsValues,
+};
 use nlm_fluent::frame::{Font, Measure};
 use nlm_fluent::metrics::{self as m, scale};
 use nlm_fluent::textinput as ti;
@@ -45,6 +49,8 @@ pub enum UpsHit {
     UseHost(usize),
     UseDirect,
     ShutdownOn,
+    /// Also shut down when the UPS connection is lost on battery (saved at once).
+    LinkLossOn,
     Action(StopAction),
     /// Open a settings card for editing.
     Edit(Sect),
@@ -69,6 +75,8 @@ pub enum UpsHit {
     Zoom,
     /// Forget the learned runtime (new battery; elevated).
     ResetCalibration,
+    /// Read the settings again (after a failed read).
+    Reload,
 }
 
 /// The settings cards.
@@ -77,6 +85,33 @@ pub enum Sect {
     Conn,
     Shutdown,
     SelfTest,
+}
+
+/// The charge a scheduled self-test waits for, as the service applies it.
+fn test_charge_rule(l: Lang) -> String {
+    let pct = nlm_core::ups::SELF_TEST_MIN_CHARGE;
+    match l {
+        Lang::Zh => format!("電量達 {pct}% 以上（不檢查從未回報電量的 UPS）"),
+        Lang::En => format!("Battery at {pct}% or more (not checked for a UPS that has never reported a charge)"),
+        Lang::Ja => format!("バッテリー残量 {pct}% 以上（残量を報告したことがない UPS では確認しません）"),
+    }
+}
+
+/// What happens to a scheduled self-test while the charge is lower.
+fn test_charge_wait(l: Lang) -> String {
+    let pct = nlm_core::ups::SELF_TEST_MIN_CHARGE;
+    let hours = nlm_core::ups::SELF_TEST_GRACE_SECS / 3600;
+    match l {
+        Lang::Zh => format!(
+            "電量低於 {pct}%，或曾回報電量的 UPS 沒有回報時，延後開始；排定時間後 {hours} 小時內未達 {pct}% 時不執行，並記錄在事件紀錄。"
+        ),
+        Lang::En => format!(
+            "While the charge is below {pct}%, or missing from a UPS that has reported it before, the test is delayed. If the charge does not reach {pct}% within {hours} hours of the scheduled time, the test is not run and the reason is recorded in Events."
+        ),
+        Lang::Ja => format!(
+            "残量が {pct}% 未満の場合、または残量を報告したことがある UPS が報告しない場合は、開始を延期します。予定時刻から {hours} 時間以内に {pct}% に達しない場合は実行せず、イベントログに記録します。"
+        ),
+    }
 }
 
 fn hhmm(m: u16) -> String {
@@ -122,6 +157,8 @@ pub struct UpsPage {
     form: Form<UpsField>,
     range: usize,
     history: Option<(Vec<UpsSample>, UpsStats)>,
+    /// Why the history asked for last could not be read (shown on the charts).
+    history_error: Option<String>,
     test: Option<Result<Vec<String>, String>>,
     scan: Option<Result<Vec<String>, String>>,
     /// The subnet the last search covered ("192.168.137").
@@ -160,6 +197,16 @@ pub struct UpsPage {
     commands: Option<Result<Vec<String>, String>>,
     ran: Option<Result<(), String>>,
     busy: bool,
+    /// Asked for the settings and not answered yet: nothing is saved from the old copy.
+    stale: bool,
+    /// The last failure of an operation asked for here.
+    failure: Failure,
+    /// The last read failed and no retry is in flight ("read again" or a status push asks).
+    load_failed: bool,
+    /// Why the settings could not be read; kept until a read succeeds.
+    load_error: Notice,
+    /// A status push has already retried the failed read.
+    auto_retried: bool,
     working: bool,
     result: Option<Result<Vec<String>, String>>,
     pub connected: bool,
@@ -168,6 +215,40 @@ pub struct UpsPage {
 
 fn digits(c: char) -> bool {
     c.is_ascii_digit()
+}
+
+/// The boxes of the automatic shutdown's numbers.
+const NUMBERS: [(UpsField, ShutdownNumber); 3] = [
+    (UpsField::Battery, ShutdownNumber::BatteryPercent),
+    (UpsField::Runtime, ShutdownNumber::RuntimeSecs),
+    (UpsField::Delay, ShutdownNumber::DelaySecs),
+];
+
+/// "The box: its limits", for a value outside them or no number at all.
+fn number_issue(l: Lang, n: ShutdownNumber) -> String {
+    let (name, unit) = match n {
+        ShutdownNumber::BatteryPercent => (tr(l, "電量低於", "Charge below"), "%"),
+        ShutdownNumber::RuntimeSecs => (tr(l, "剩餘時間低於", "Runtime below"), tr(l, "秒", "s")),
+        ShutdownNumber::DelaySecs => (tr(l, "倒數", "Countdown"), tr(l, "秒", "s")),
+    };
+    let (min, max) = n.range().into_inner();
+    match l {
+        Lang::Zh => format!("{name}：允許範圍為 {min}～{max} {unit}"),
+        Lang::En => format!("{name}: allowed range {min}–{max} {unit}"),
+        Lang::Ja => format!("{name}：指定できる範囲は {min}～{max} {unit}"),
+    }
+}
+
+/// What the check of the settings (nlm-core, English) says, for the space beside the buttons.
+fn issue_text(l: Lang, e: &'static str) -> &'static str {
+    match e {
+        "UPS: the NUT server is missing or invalid" => tr(l, "伺服器位址不正確", "Invalid server address"),
+        "UPS: port must be 1–65535" => tr(l, "埠：1～65535", "Port: 1–65535"),
+        "UPS: invalid UPS name" => tr(l, "UPS 名稱不正確", "Invalid UPS name"),
+        "UPS: poll interval must be 1–60 seconds" => tr(l, "輪詢間隔：1～60 秒", "Poll interval: 1–60 s"),
+        "UPS self-test: every 1 to 90 days" => tr(l, "間隔：1～90 天", "Every 1–90 days"),
+        other => other,
+    }
 }
 
 impl UpsPage {
@@ -183,6 +264,7 @@ impl UpsPage {
             form: Form::default(),
             range: 1,
             history: None,
+            history_error: None,
             test: None,
             scan: None,
             scan_prefix: String::new(),
@@ -206,12 +288,17 @@ impl UpsPage {
             commands: None,
             ran: None,
             busy: false,
+            stale: false,
+            failure: Failure::default(),
+            load_failed: false,
+            load_error: Notice::default(),
+            auto_retried: false,
             working: false,
             result: None,
             connected: false,
             cmds: Vec::new(),
         };
-        p.fill(&UpsConfig::default());
+        p.fill(&UpsConfig::default(), false);
         p
     }
 
@@ -222,9 +309,55 @@ impl UpsPage {
         p
     }
 
+    /// Which of the two instances this is, for the answer to a save.
+    fn origin(&self) -> Origin {
+        if self.settings_mode {
+            Origin::UpsSettings
+        } else {
+            Origin::Ups
+        }
+    }
+
     pub fn load(&mut self) {
+        // What the page holds may be out of date until the answer arrives.
+        self.stale = true;
+        self.failure.ask();
+        self.load_failed = false;
         self.zoom = None;
         self.cmds.push(UiCommand::LoadUps(RANGES[self.range]));
+    }
+
+    /// Whether the settings held may be saved from: false while they are being read again.
+    /// The controls keep their look meanwhile (a read takes a moment; greying them out would
+    /// flicker on every visit). They are greyed only after a read failed ([`Self::can_save`]).
+    fn fresh(&self) -> bool {
+        !self.stale
+    }
+
+    /// Whether what saves settings is shown as usable.
+    fn can_save(&self) -> bool {
+        self.connected && self.view.is_some() && self.load_error.why().is_none()
+    }
+
+    /// "Cannot read the UPS settings" with the reason and "read again", where the page shows
+    /// results; nothing when it could. Returns the y below it.
+    fn load_error_row(
+        &self,
+        v: &mut Vec<El<UpsHit, UpsField>>,
+        at: (i32, i32, i32),
+        dpi: u32,
+        ms: &dyn Measure,
+    ) -> i32 {
+        let l = self.lang;
+        let error = self.load_error.last();
+        let text = match l {
+            Lang::Zh => format!("無法讀取 UPS 設定：{error}"),
+            Lang::En => format!("Cannot read the UPS settings: {error}"),
+            Lang::Ja => format!("UPS の設定を読み取れません：{error}"),
+        };
+        let again = tr(l, "重新讀取", "Read again");
+        let button = (UpsHit::Reload, again, self.connected && self.load_failed);
+        notice_row(v, at, &self.load_error, text, Some(button), self.form.now(), dpi, ms)
     }
 
     /// The end of a drag across a history chart: the period dragged over becomes the
@@ -278,9 +411,10 @@ impl UpsPage {
         self.live = older;
     }
 
-    fn fill(&mut self, c: &UpsConfig) {
+    /// Puts `c` into the boxes. `password_set`: from the status that came with `c` (the
+    /// page may not have stored it yet).
+    fn fill(&mut self, c: &UpsConfig, password_set: bool) {
         use UpsField::*;
-        let password_set = self.status().is_some_and(|s| s.password_set);
         let f = &mut self.form;
         f.set(Host, &c.host, 120, ti::any_char, false);
         f.set(Port, &c.port.to_string(), 5, digits, false);
@@ -293,9 +427,17 @@ impl UpsPage {
         f.set(User, user, 64, ti::any_char, false);
         f.set(Password, "", 128, ti::any_char, true);
         f.set(Poll, &c.poll_secs.to_string(), 2, digits, false);
-        f.set(Battery, &c.shutdown.battery_percent.to_string(), 3, digits, false);
-        f.set(Runtime, &c.shutdown.runtime_secs.to_string(), 5, digits, false);
-        f.set(Delay, &c.shutdown.delay_secs.to_string(), 4, digits, false);
+        // Shown as stored, typed or pasted: leaving characters out would make another number
+        // of it ("1.5" → 15, "36000" → 3600). What is no number is refused on saving.
+        for (field, n) in NUMBERS {
+            f.set(
+                field,
+                &n.of(&mut c.shutdown.clone()).to_string(),
+                32,
+                ti::any_char,
+                false,
+            );
+        }
         f.set(TestDays, &c.self_test.every_days.to_string(), 2, digits, false);
         f.set(
             TestAt,
@@ -342,12 +484,20 @@ impl UpsPage {
             })
     }
 
+    /// No server in the box, but a password typed or stored: the service deletes it when a
+    /// server is saved later without it.
+    fn unaddressed(&self) -> bool {
+        self.form.text(UpsField::Host).trim().is_empty()
+            && (!self.form.text(UpsField::Password).is_empty() || self.status().is_some_and(|s| s.password_set))
+    }
+
     /// A stored password usable for the server in the boxes.
     fn password_stored(&self) -> bool {
         !self.server_changed() && self.status().is_some_and(|s| s.password_set)
     }
 
-    /// Saves `c` (UAC); the password goes along when one is typed.
+    /// Saves `c` (UAC). Only the connection dialog sends the password box; everything else
+    /// keeps the stored password.
     fn save(&mut self, c: UpsConfig) {
         if self.busy {
             return;
@@ -359,23 +509,35 @@ impl UpsPage {
         }
         self.busy = true;
         self.result = None;
-        self.cmds.push(UiCommand::ApplyConfig(Box::new(ConfigChange::Ups {
-            ups: c,
-            password: (!pw.is_empty()).then_some(Some(pw)),
-        })));
+        self.cmds.push(UiCommand::ApplyConfig(
+            self.origin(),
+            Box::new(ConfigChange::Ups {
+                ups: c,
+                password: (self.editing == Some(Sect::Conn) && !pw.is_empty()).then_some(Some(pw)),
+            }),
+        ));
     }
 
     /// A switch in a card header: saved right away (like Windows settings).
     fn toggle_saved(&mut self, f: impl FnOnce(&mut UpsConfig)) {
-        let Some(mut c) = self.view.as_ref().map(|v| v.config.clone()) else {
+        let Some((mut c, password_set)) = self.view.as_ref().map(|v| (v.config.clone(), v.status.password_set)) else {
             return;
         };
+        if !self.fresh() {
+            return;
+        }
         f(&mut c);
         match c.issue() {
-            // Monitoring on but no server yet: open the card to fill it in.
+            // Monitoring on but no server yet, or automatic shutdown on with a number outside
+            // its limits: open the card to fill it in.
             Some(_) => {
-                self.fill(&c);
-                self.editing = Some(Sect::Conn);
+                self.fill(&c, password_set);
+                self.result = None;
+                self.editing = Some(if c.connection_issue().is_none() && c.shutdown.issue().is_some() {
+                    Sect::Shutdown
+                } else {
+                    Sect::Conn
+                });
             }
             None => {
                 self.enabled = c.enabled;
@@ -395,22 +557,34 @@ impl UpsPage {
             t(f).parse::<u32>()
                 .map_err(|_| format!("{what}{}", tr(l, "需為數字", " must be a number")))
         };
+        // The other dialogs keep what is saved. So do trust_fsd (set on the network protection
+        // page) and on_link_loss (its own switch in the card) in this one.
+        let mut shutdown = ShutdownPolicy {
+            enabled: self.shutdown_on,
+            ..self.view.as_ref().map(|v| v.config.shutdown).unwrap_or_default()
+        };
+        if self.editing == Some(Sect::Shutdown) {
+            shutdown.action = self.action;
+            for (field, n) in NUMBERS {
+                let text = t(field);
+                // Rust also takes "+50".
+                let number = text.parse().ok().filter(|_| text.chars().all(digits));
+                *n.of(&mut shutdown) = number.ok_or_else(|| number_issue(l, n))?;
+            }
+        }
+        if let Some(n) = shutdown.out_of_range().filter(|_| shutdown.enabled) {
+            return Err(number_issue(l, n));
+        }
         let c = UpsConfig {
             enabled: self.enabled,
             host: t(Host),
             port: t(Port).parse().unwrap_or(0),
             ups_name: t(Name),
             username: t(User),
-            poll_secs: n(Poll, tr(l, "輪詢間隔", "Poll interval"))?,
-            shutdown: ShutdownPolicy {
-                enabled: self.shutdown_on,
-                battery_percent: n(Battery, tr(l, "電量門檻", "Battery threshold"))?,
-                runtime_secs: n(Runtime, tr(l, "剩餘時間門檻", "Runtime threshold"))?,
-                action: self.action,
-                delay_secs: n(Delay, tr(l, "倒數", "Countdown"))?,
-                // Set on the network protection page; kept as saved.
-                trust_fsd: self.view.as_ref().map(|v| v.config.shutdown.trust_fsd).unwrap_or(false),
-            },
+            poll_secs: t(Poll)
+                .parse()
+                .map_err(|_| tr(l, "輪詢間隔：1～60 秒", "Poll interval: 1–60 s").to_string())?,
+            shutdown,
             self_test: nlm_core::ups::SelfTestSchedule {
                 enabled: self.test_on,
                 every_days: n(TestDays, tr(l, "測試間隔", "Test interval"))?,
@@ -420,7 +594,7 @@ impl UpsPage {
             },
         };
         match c.issue() {
-            Some(e) => Err(e.into()),
+            Some(e) => Err(issue_text(l, e).into()),
             None => Ok(c),
         }
     }
@@ -435,8 +609,13 @@ impl UpsPage {
             UiEvent::Ups(v) => {
                 let keep = self.dirty() && self.view.as_ref().is_some_and(|o| o.config == v.config);
                 if !keep {
-                    self.fill(&v.config);
+                    self.fill(&v.config, v.status.password_set);
                 }
+                self.stale = false;
+                self.load_failed = false;
+                self.load_error.set(None, self.form.now());
+                self.auto_retried = false;
+                self.failure.read(self.form.now());
                 self.record(&v.status);
                 self.view = Some(*v);
             }
@@ -445,15 +624,29 @@ impl UpsPage {
                 if let Some(v) = &mut self.view {
                     v.status = *st;
                 }
+                // The service is talking again: read what could not be read.
+                // Once only: a read that keeps failing is left to "read again".
+                if self.settings_mode && self.load_failed && !self.auto_retried {
+                    self.auto_retried = true;
+                    self.load();
+                }
             }
             UiEvent::UpsHistory(s, st) => {
                 self.history = Some((s, st));
+                self.history_error = None;
                 // A new range: the lines drawn now rearrange into the new ones.
                 if let Some(from) = self.morph_from.take() {
                     let now = self.form.clock.unwrap_or_else(std::time::Instant::now);
                     self.morph = Some((now, from));
                     self.form.busy_until = Some(now + std::time::Duration::from_millis(crate::form::MORPH_MS));
                 }
+            }
+            // What was read before belongs to another range or time: not drawn under the reason.
+            UiEvent::UpsHistoryFailed(e) => {
+                self.history = None;
+                self.history_error = Some(e);
+                self.morph_from = None;
+                self.morph = None;
             }
             UiEvent::UpsRecent(s) => self.seed_live(&s),
             UiEvent::UpsTested(r) => {
@@ -476,13 +669,12 @@ impl UpsPage {
             UiEvent::UpsRan(r) => self.ran = Some(r),
             UiEvent::UpsCalibrationReset(r) => {
                 self.busy = false;
-                let ok = r.is_ok();
                 self.result = Some(r);
-                if ok {
-                    self.load();
-                }
+                // Also after a failure: a read that failed meanwhile was not noted.
+                self.load();
             }
-            UiEvent::NetworkApplied(r) if self.busy => {
+            UiEvent::Operated(o, r) if o == self.origin() => self.failure.answered(r, self.form.now()),
+            UiEvent::NetworkApplied(o, r) if o == self.origin() && self.busy => {
                 self.busy = false;
                 if r.is_ok() {
                     self.editing = None;
@@ -491,9 +683,12 @@ impl UpsPage {
                 self.result = Some(r);
                 self.load();
             }
-            UiEvent::Error(e) if self.busy => {
-                self.busy = false;
-                self.result = Some(Err(e));
+            // A save ends with NetworkApplied and a calibration reset with its own answer,
+            // on every path: an error meanwhile is another request's.
+            UiEvent::Error(..) if self.busy => {}
+            UiEvent::Error(Asked::Ups, e) if self.stale => {
+                self.load_failed = true;
+                self.load_error.set(Some(e), self.form.now());
             }
             _ => {}
         }
@@ -850,6 +1045,11 @@ impl FormPage for UpsPage {
         self.zoom_to_selection();
     }
 
+    /// A period being marked on a chart is dropped: no zoom.
+    fn page_cancel(&mut self) -> bool {
+        self.form.grab.take().is_some() | self.select.take().is_some()
+    }
+
     fn placeholder(&self, f: UpsField, ph: &'static str) -> &'static str {
         if f == UpsField::Password && self.password_stored() {
             tr(self.lang, "（不變更）", "(unchanged)")
@@ -860,7 +1060,9 @@ impl FormPage for UpsPage {
 
     fn click(&mut self, h: UpsHit) {
         match h {
-            UpsHit::CancelShutdown => self.cmds.push(UiCommand::CancelShutdown),
+            UpsHit::CancelShutdown => self
+                .cmds
+                .push(UiCommand::Operate(self.origin(), Operation::CancelShutdown)),
             UpsHit::RangeMenu(i) => self.menu = if self.menu == Some(i) { None } else { Some(i) },
             UpsHit::EventsBar => {}
             UpsHit::ToggleEvents => {
@@ -875,6 +1077,11 @@ impl FormPage for UpsPage {
             }
             // Zooming is a drag (`page_drag`, `page_release`), not a click.
             UpsHit::Zoom => {}
+            UpsHit::Reload => {
+                if self.load_failed {
+                    self.load();
+                }
+            }
             UpsHit::ResetCalibration => {
                 if !self.busy {
                     self.busy = true;
@@ -908,11 +1115,15 @@ impl FormPage for UpsPage {
             }
             UpsHit::Enabled => self.toggle_saved(|c| c.enabled = !c.enabled),
             UpsHit::ShutdownOn => self.toggle_saved(|c| c.shutdown.enabled = !c.shutdown.enabled),
+            UpsHit::LinkLossOn => self.toggle_saved(|c| c.shutdown.on_link_loss = !c.shutdown.on_link_loss),
             UpsHit::SelfTestOn => self.toggle_saved(|c| c.self_test.enabled = !c.self_test.enabled),
             UpsHit::TestKind(deep) => self.test_deep = deep,
             UpsHit::Edit(sect) => {
+                if !self.fresh() {
+                    return;
+                }
                 if let Some(v) = self.view.clone() {
-                    self.fill(&v.config);
+                    self.fill(&v.config, v.status.password_set);
                 }
                 self.result = None;
                 self.test = None;
@@ -1012,13 +1223,18 @@ impl FormPage for UpsPage {
                     }
                 }
             }
-            UpsHit::Save => match self.current() {
-                Ok(c) => self.save(c),
-                Err(e) => self.result = Some(Err(e)),
-            },
+            UpsHit::Save => {
+                if self.fresh() {
+                    match self.current() {
+                        Ok(c) => self.save(c),
+                        // Shown by the dialog as long as it applies.
+                        Err(_) => self.result = None,
+                    }
+                }
+            }
             UpsHit::Cancel => {
                 if let Some(v) = self.view.clone() {
-                    self.fill(&v.config);
+                    self.fill(&v.config, v.status.password_set);
                 }
                 self.editing = None;
                 self.result = None;
@@ -1053,31 +1269,32 @@ impl FormPage for UpsPage {
 
         // ---- countdown
         if let Some(c) = st.and_then(|s| s.countdown) {
-            let card = Rect::new(x, y, cw, s(64));
-            v.push(El::Card(card));
-            let text = match l {
-                Lang::Zh => format!(
-                    "UPS 電量不足：{} 秒後{}",
-                    c.remaining_secs,
-                    Self::action_label(l, c.action)
-                ),
-                Lang::En => format!(
-                    "UPS battery low: {} in {} s",
-                    Self::action_label(l, c.action),
-                    c.remaining_secs
-                ),
-                Lang::Ja => format!(
-                    "UPS 残量低下：{} 秒後に{}",
-                    c.remaining_secs,
-                    Self::action_label(l, c.action)
-                ),
+            let action = Self::action_label(l, c.action);
+            let text = |secs: u64| match (c.reason, l) {
+                (CountdownReason::LowBattery, Lang::Zh) => format!("UPS 電量不足：{secs} 秒後{action}"),
+                (CountdownReason::LowBattery, Lang::En) => format!("UPS battery low: {action} in {secs} s"),
+                (CountdownReason::LowBattery, Lang::Ja) => format!("UPS 残量低下：{secs} 秒後に{action}"),
+                (CountdownReason::LinkLost, Lang::Zh) => format!("停電期間失去 UPS 連線：{secs} 秒後{action}"),
+                (CountdownReason::LinkLost, Lang::En) => {
+                    format!("UPS connection lost during a power cut: {action} in {secs} s")
+                }
+                (CountdownReason::LinkLost, Lang::Ja) => {
+                    format!("停電中に UPS との接続が失われました：{secs} 秒後に{action}")
+                }
             };
-            v.push(El::Text(
-                Rect::new(card.x + pad, card.y + s(20), cw - s(200), s(24)),
-                text,
-                Font::CardTitle,
-                Tone::Err,
-            ));
+            // A long line wraps and the card grows with it; sized for the longest countdown, so
+            // nothing moves while it counts.
+            let tw = cw - s(200);
+            let lines = line_count(ms, &text(MAX_COUNTDOWN), Font::CardTitle, tw);
+            let text = text(c.remaining_secs);
+            let card = Rect::new(x, y, cw, s(64) + (lines - 1) * s(24));
+            v.push(El::Card(card));
+            let r = Rect::new(card.x + pad, card.y + s(20), tw, lines * s(24));
+            v.push(if lines > 1 {
+                El::Para(r, text, Font::CardTitle, Tone::Err)
+            } else {
+                El::Text(r, text, Font::CardTitle, Tone::Err)
+            });
             let label = tr(l, "取消關機", "Cancel");
             let w = bw(ms, label, dpi);
             v.push(El::Button(
@@ -1102,6 +1319,10 @@ impl FormPage for UpsPage {
             ));
             y += s(26);
         }
+        // Under the countdown whose "cancel" failed (also when that countdown is over).
+        let now = self.form.now();
+        y = failure_row(&mut v, (x, y, cw), &self.failure, l, now, dpi, ms);
+        y += self.failure.notice.part(s(8), now);
 
         // ---- dashboard: battery ring | metric grid
         let h = s(250);
@@ -1540,13 +1761,20 @@ impl FormPage for UpsPage {
                 f(stats.min_charge, " %"),
                 format!("{} {}", tr(l, "平均", "avg"), f(stats.avg_charge, " %")),
             ),
+            // Counted from the history: unknown, not zero, when it could not be read.
             (
                 tr(l, "停電次數", "Outages"),
-                stats.outages.to_string(),
+                match self.history_error {
+                    Some(_) => "—".into(),
+                    None => stats.outages.to_string(),
+                },
                 format!(
                     "{} {}",
                     tr(l, "電池供電", "on battery"),
-                    duration(l, stats.on_battery_secs)
+                    match self.history_error {
+                        Some(_) => "—".into(),
+                        None => duration(l, stats.on_battery_secs),
+                    }
                 ),
             ),
         ];
@@ -1804,6 +2032,13 @@ impl FormPage for UpsPage {
                     self.chart_at.set(Some((chart.x, chart.w, t0, t1)));
                 }
                 v.push(El::Probe(Box::new(probe)));
+            } else if let Some(e) = &self.history_error {
+                let text = match l {
+                    Lang::Zh => format!("無法讀取歷史記錄：{e}"),
+                    Lang::En => format!("Cannot read the history: {e}"),
+                    Lang::Ja => format!("履歴を読み取れません：{e}"),
+                };
+                v.push(El::Center(area, text, Font::Caption, Tone::Err));
             } else {
                 v.push(El::Center(
                     area,
@@ -2039,7 +2274,7 @@ impl UpsPage {
         let cw = (panel.right() - x - s(m::CONTENT_LEFT_PAD)).max(s(300));
         let pad = s(m::CARD_PAD);
         let gap = s(m::CARD_GAP).max(s(12));
-        let on = self.connected && self.view.is_some();
+        let on = self.can_save();
         let mut v: Vec<El<UpsHit, UpsField>> = Vec::new();
         let mut y = s(m::FIRST_CARD_Y);
         let st = self.status();
@@ -2211,7 +2446,15 @@ impl UpsPage {
                 label.into(),
                 on && editing.is_none(),
             ));
-            y = ry + s(6);
+            y = link_loss_row(
+                &mut v,
+                l,
+                Rect::new(x, ry + s(6), cw, 0),
+                saved.shutdown.on_link_loss,
+                on && !self.busy,
+                dpi,
+                ms,
+            );
         }
         y = end_card(&mut v, ci, y);
         y += gap;
@@ -2282,6 +2525,11 @@ impl UpsPage {
                 ),
                 (tr(l, "時間", "Time").to_string(), hhmm(st_cfg.at_minute), Tone::Primary),
                 (tr(l, "類型", "Kind").to_string(), kind.to_string(), Tone::Primary),
+                (
+                    tr(l, "開始條件", "Starts when").to_string(),
+                    test_charge_rule(l),
+                    Tone::Primary,
+                ),
                 (tr(l, "上次結果", "Last result").to_string(), last, Tone::Primary),
             ];
             let ry = value_rows(&mut v, x, y, cw, &rows, dpi, ms);
@@ -2376,6 +2624,7 @@ impl UpsPage {
                 v.push(El::Text(Rect::new(x, y + s(8), cw, s(20)), t, Font::Caption, tone));
                 y += s(30);
             }
+            y = self.load_error_row(&mut v, (x, y, cw), dpi, ms);
         }
         (v, y + s(24))
     }
@@ -2400,6 +2649,8 @@ impl UpsPage {
         let bottom = match sect {
             Sect::Conn => {
                 let mut ry = y + s(14);
+                let label = tr(l, "使用直連 NAS 位址", "Use the direct-link NAS");
+                let direct_w = bw(ms, label, dpi);
                 let host = field_row(
                     &mut v,
                     x,
@@ -2412,13 +2663,12 @@ impl UpsPage {
                         Lang::En => "e.g. 192.168.137.92",
                         Lang::Ja => "例：192.168.137.92",
                     },
-                    s(220),
+                    s(220).min(crate::form::box_beside(cw, direct_w, dpi)),
                     dpi,
                 );
                 let direct = self.view.as_ref().and_then(|v| v.reservations.first()).is_some();
-                let label = tr(l, "使用直連 NAS 位址", "Use the direct-link NAS");
                 v.push(El::Button(
-                    Rect::new(host.right() + s(8), ry, bw(ms, label, dpi), s(32)),
+                    Rect::new(host.right() + s(8), ry, direct_w, s(32)),
                     UpsHit::UseDirect,
                     label.into(),
                     false,
@@ -2515,6 +2765,17 @@ impl UpsPage {
                 };
                 field_row(&mut v, x, ry, cw, pw_label, UpsField::Password, "", s(220), dpi);
                 ry += s(44);
+                // Its place is kept, so that nothing moves while typing.
+                let hint = tr(
+                    l,
+                    "尚未設定位址；之後設定位址時，需重新輸入密碼。",
+                    "No address is set. When you set one later, enter the password again.",
+                );
+                let row = crate::form::message_row(x + pad, ry - s(16), cw - 2 * pad, hint, None, dpi, ms);
+                if self.unaddressed() {
+                    v.push(El::Para(row.text, hint.into(), Font::Caption, Tone::Caution));
+                }
+                ry = row.bottom + s(8);
                 field_row(
                     &mut v,
                     x,
@@ -2678,6 +2939,15 @@ impl UpsPage {
                     ms,
                 );
                 ry += s(44);
+                let wait = test_charge_wait(l);
+                let lines = crate::form::para_lines(ms, &wait, Font::Caption, cw - 2 * pad);
+                v.push(El::Para(
+                    Rect::new(x + pad, ry, cw - 2 * pad, lines * s(18)),
+                    wait,
+                    Font::Caption,
+                    Tone::Muted,
+                ));
+                ry += lines * s(18) + s(6);
                 let note = if self.test_deep {
                     tr(
                         l,
@@ -2787,9 +3057,14 @@ impl UpsPage {
         let s = |n| scale(n, dpi);
         let l = self.lang;
         let pad = s(m::CARD_PAD);
-        let on = self.connected && self.view.is_some();
+        let on = self.can_save();
         let save = tr(l, "儲存", "Save");
         let cancel = tr(l, "取消", "Cancel");
+        // The messages of this dialog are longer than the space beside the buttons: a line of
+        // their own, always there, so that nothing moves while typing.
+        let own_line = self.editing == Some(Sect::Shutdown);
+        let note_y = y;
+        let y = if own_line { y + s(26) } else { y };
         // Save (primary, shield) and Cancel, centred under the content (Tor ui-design §6.5).
         let (save_r, _) = crate::form::dialog_buttons(
             v,
@@ -2811,12 +3086,16 @@ impl UpsPage {
             }
         };
         v.push(El::Text(
-            Rect::new(x + pad, y + s(6), (save_r.x - x - pad - s(8)).max(0), s(20)),
+            if own_line {
+                Rect::new(x + pad, note_y, cw - 2 * pad, s(20))
+            } else {
+                Rect::new(x + pad, y + s(6), (save_r.x - x - pad - s(8)).max(0), s(20))
+            },
             note,
             Font::Caption,
             tone,
         ));
-        y + s(32)
+        self.load_error_row(v, (x + pad, y + s(32), cw - 2 * pad), dpi, ms)
     }
 }
 
@@ -2827,16 +3106,94 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// The longest countdown the settings allow, in seconds (design §3.7).
+pub(crate) const MAX_COUNTDOWN: u64 = *ShutdownNumber::DelaySecs.range().end() as u64;
+
+/// The "shut down when the connection is lost" switch row of the automatic-shutdown card:
+/// a seam, the name and its explanation (both wrap) on the left, the switch on the right.
+/// `at` gives the card's left, the row's top and the card's width; returns the row's bottom.
+fn link_loss_row(
+    v: &mut Vec<El<UpsHit, UpsField>>,
+    l: Lang,
+    at: Rect,
+    on: bool,
+    enabled: bool,
+    dpi: u32,
+    ms: &dyn Measure,
+) -> i32 {
+    let s = |n| scale(n, dpi);
+    let pad = s(m::CARD_PAD);
+    let top = seam(v, at.x, at.y, at.w, dpi);
+    let sw_x = crate::form::toggle_rect(at.x + at.w, 0, dpi).x;
+    let tw = sw_x - s(12) - (at.x + pad);
+    let name = tr(
+        l,
+        "失去 UPS 連線時也關機",
+        "Also shut down when the UPS connection is lost",
+    );
+    let desc = tr(
+        l,
+        "停電期間失去連線滿 60 秒時開始倒數。僅網路中斷時也會關機。",
+        "The countdown starts 60 seconds after the connection is lost during a power cut. The PC also shuts down when only the network fails.",
+    );
+    let mut y = top + s(10);
+    for (text, font, tone, line) in [
+        (name, Font::Body, Tone::Primary, s(20)),
+        (desc, Font::Caption, Tone::Secondary, s(18)),
+    ] {
+        let lines = line_count(ms, text, font, tw);
+        let r = Rect::new(at.x + pad, y, tw, lines * line + s(2));
+        if font == Font::Body {
+            crate::form::label(name, r);
+        }
+        v.push(if lines > 1 {
+            El::Para(r, text.into(), font, tone)
+        } else {
+            El::Text(r, text.into(), font, tone)
+        });
+        y = r.bottom() + s(2);
+    }
+    let bottom = y + s(8);
+    v.push(El::Toggle(
+        crate::form::toggle_rect(at.x + at.w, header_mid(top, bottom), dpi),
+        UpsHit::LinkLossOn,
+        on,
+        enabled,
+    ));
+    bottom
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::form::Hit;
     use nlm_core::ups::{Countdown, UpsValues};
     use nlm_fluent::frame::{ApproxMeasure, Frame};
     use nlm_fluent::theme::Theme;
 
+    /// The CPU time this thread has used: other programs on a busy PC do not add to it, as they
+    /// do to the elapsed time. Windows counts it in steps of about 16 ms.
+    #[cfg(windows)]
+    fn thread_time() -> std::time::Duration {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let [mut created, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: the pseudo handle of this thread, and four valid places to write to.
+        unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut ended, &mut kernel, &mut user) }.unwrap();
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        std::time::Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+    }
+
+    /// Elsewhere the elapsed time stands in for it.
+    #[cfg(not(windows))]
+    fn thread_time() -> std::time::Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+
     /// A 30-day history (600 samples, as the service sends) with events: laying out and
-    /// drawing the whole page stays quick (2026-12-17: 30 days was nearly unusable).
+    /// drawing the whole page stays quick (2026-12-17: 30 days was nearly unusable). In CPU
+    /// time: by the clock this failed on a busy PC (T-022).
     #[test]
     fn thirty_days_draw_quickly() {
         use crate::form::FormPage;
@@ -2862,7 +3219,7 @@ mod tests {
         let t = Theme::new(true, Accent::default());
         let (w, h) = (1800, 4000);
         let mut buf = vec![0u32; (w * h) as usize];
-        let started = std::time::Instant::now();
+        let started = thread_time();
         for _ in 0..3 {
             let mut f = Frame::default();
             p.page_paint(&mut f, panel, 144, &t, &m, None, None);
@@ -2873,10 +3230,10 @@ mod tests {
                 }
             }
         }
-        let per_frame = started.elapsed() / 3;
+        let per_frame = (thread_time() - started) / 3;
         assert!(
             per_frame < std::time::Duration::from_millis(250),
-            "{per_frame:?} a frame (debug build)"
+            "{per_frame:?} of CPU time a frame (debug build)"
         );
     }
 
@@ -2965,6 +3322,8 @@ mod tests {
                 countdown: Some(Countdown {
                     action: StopAction::Shutdown,
                     remaining_secs: 30,
+                    reason: Default::default(),
+                    remaining_ms: 30_000,
                 }),
                 ..Default::default()
             },
@@ -3056,7 +3415,7 @@ mod tests {
         p.apply(view(&cfg));
         p.click(UpsHit::SelfTestOn);
         match p.cmds.last().cloned() {
-            Some(UiCommand::ApplyConfig(c)) => match *c {
+            Some(UiCommand::ApplyConfig(_, c)) => match *c {
                 ConfigChange::Ups { ups, .. } => assert!(ups.self_test.enabled),
                 other => panic!("{other:?}"),
             },
@@ -3076,7 +3435,7 @@ mod tests {
         p.click(UpsHit::TestKind(true));
         p.click(UpsHit::Save);
         match p.cmds.last().cloned() {
-            Some(UiCommand::ApplyConfig(c)) => match *c {
+            Some(UiCommand::ApplyConfig(_, c)) => match *c {
                 ConfigChange::Ups { ups, .. } => {
                     let s = ups.self_test;
                     assert_eq!((s.enabled, s.every_days, s.at_minute, s.deep), (true, 7, 270, true));
@@ -3087,6 +3446,60 @@ mod tests {
         }
         p.form.refresh(UpsField::TestAt, "25:00");
         assert!(p.current().is_err());
+    }
+
+    /// The card and its dialog say that a scheduled test waits for the charge, in every
+    /// language and with the service's own numbers.
+    #[test]
+    fn the_scheduled_test_names_the_charge_it_waits_for() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 860);
+        assert_eq!(nlm_core::ups::SELF_TEST_MIN_CHARGE, 90.0);
+        assert_eq!(nlm_core::ups::SELF_TEST_GRACE_SECS, 6 * 3600);
+        let cases = [
+            (
+                Lang::Zh,
+                "電量達 90% 以上（不檢查從未回報電量的 UPS）",
+                "電量低於 90%，或曾回報電量的 UPS 沒有回報時，延後開始；排定時間後 6 小時內未達 90% 時不執行，並記錄在事件紀錄。",
+            ),
+            (
+                Lang::En,
+                "Battery at 90% or more (not checked for a UPS that has never reported a charge)",
+                "While the charge is below 90%, or missing from a UPS that has reported it before, the test is delayed. If the charge does not reach 90% within 6 hours of the scheduled time, the test is not run and the reason is recorded in Events.",
+            ),
+            (
+                Lang::Ja,
+                "バッテリー残量 90% 以上（残量を報告したことがない UPS では確認しません）",
+                "残量が 90% 未満の場合、または残量を報告したことがある UPS が報告しない場合は、開始を延期します。予定時刻から 6 時間以内に 90% に達しない場合は実行せず、イベントログに記録します。",
+            ),
+        ];
+        for (lang, card, dialog) in cases {
+            let mut cfg = UpsConfig {
+                enabled: true,
+                host: "192.168.137.92".into(),
+                ups_name: "qnapups".into(),
+                ..Default::default()
+            };
+            cfg.self_test.enabled = true;
+            let mut p = UpsPage::new(lang);
+            p.connected = true;
+            p.apply(UiEvent::Ups(Box::new(UpsView {
+                config: cfg.clone(),
+                status: UpsStatus::default(),
+                host: "192.168.137.1".parse().unwrap(),
+                reservations: Vec::new(),
+            })));
+            let (els, _) = p.build_settings(panel, 96, &m);
+            let all = texts(&els);
+            assert!(all.iter().any(|t| t.contains(card)), "{lang:?}: {all:?}");
+            // For the quick and the full test alike.
+            for deep in [false, true] {
+                p.click(UpsHit::Edit(Sect::SelfTest));
+                p.click(UpsHit::TestKind(deep));
+                let all = texts(&p.edit_dialog(panel, 96, &m).unwrap());
+                assert!(all.iter().any(|t| t.contains(dialog)), "{lang:?} {deep}: {all:?}");
+            }
+        }
     }
 
     /// The learned runtime is shown on the UPS settings page, with an administrator's
@@ -3146,6 +3559,1194 @@ mod tests {
         assert_eq!(p.result, Some(Err("已取消".into())));
     }
 
+    /// The "lost connection" switch: in the automatic-shutdown card only while that is on,
+    /// changes `on_link_loss` alone, and never overlaps its wrapped text.
+    #[test]
+    fn link_loss_switch() {
+        let m = ApproxMeasure { dpi: 96 };
+        let mut cfg = UpsConfig {
+            enabled: true,
+            host: "192.168.137.92".into(),
+            ups_name: "qnapups".into(),
+            ..Default::default()
+        };
+        cfg.shutdown.enabled = true;
+        cfg.shutdown.trust_fsd = true;
+        cfg.shutdown.delay_secs = 45;
+        let view = |c: &UpsConfig| {
+            UiEvent::Ups(Box::new(UpsView {
+                config: c.clone(),
+                status: UpsStatus {
+                    password_set: true,
+                    ..Default::default()
+                },
+                host: "192.168.137.1".parse().unwrap(),
+                reservations: Vec::new(),
+            }))
+        };
+        let switch = |els: &[El<UpsHit, UpsField>]| {
+            els.iter().find_map(|e| match e {
+                El::Toggle(r, UpsHit::LinkLossOn, on, enabled) => Some((*r, *on, *enabled)),
+                _ => None,
+            })
+        };
+        let mut p = page();
+        for (lang, name, desc) in [
+            (
+                Lang::Zh,
+                "失去 UPS 連線時也關機",
+                "停電期間失去連線滿 60 秒時開始倒數。僅網路中斷時也會關機。",
+            ),
+            (
+                Lang::En,
+                "Also shut down when the UPS connection is lost",
+                "The countdown starts 60 seconds after the connection is lost during a power cut. The PC also shuts down when only the network fails.",
+            ),
+            (
+                Lang::Ja,
+                "UPS との接続が失われた場合もシャットダウン",
+                "停電中に接続が 60 秒間失われるとカウントダウンを開始します。ネットワークの切断だけでもシャットダウンします。",
+            ),
+        ] {
+            p.lang = lang;
+            p.apply(view(&cfg));
+            for width in [360, 945] {
+                let panel = Rect::new(60, 0, width, 900);
+                let (els, _) = p.build_settings(panel, 96, &m);
+                let (sw, on, enabled) = switch(&els).expect("the switch");
+                assert!(on && enabled);
+                let text = |want: &str| {
+                    els.iter()
+                        .find_map(|e| match e {
+                            El::Text(r, t, font, _) | El::Para(r, t, font, _) if t == want => {
+                                Some((*r, *font, matches!(e, El::Para(..))))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("{want}"))
+                };
+                for want in [name, desc] {
+                    let (r, font, wraps) = text(want);
+                    assert!(r.right() <= sw.x - 12, "{want} under the switch at {width}");
+                    let lines = crate::form::para_lines(&m, want, font, r.w);
+                    if m.text_width(want, font) > r.w {
+                        assert!(wraps && r.h >= lines * 18, "{want} must wrap at {width}");
+                    }
+                }
+                let (name_r, desc_r) = (text(name).0, text(desc).0);
+                assert!(name_r.bottom() <= desc_r.y);
+                // Inside the shutdown card.
+                let card = els
+                    .iter()
+                    .find_map(|e| match e {
+                        El::Card(c) if c.contains(sw.x, sw.y) => Some(*c),
+                        _ => None,
+                    })
+                    .expect("a card around the switch");
+                assert!(card.bottom() >= desc_r.bottom());
+                assert!(els.iter().any(|e| matches!(
+                    e,
+                    El::Subtle(r, UpsHit::Edit(Sect::Shutdown), ..) if card.contains(r.x, r.y)
+                )));
+            }
+        }
+        // A click saves the same configuration with only this setting flipped.
+        for saved in [true, false] {
+            cfg.shutdown.on_link_loss = saved;
+            p.busy = false;
+            p.apply(view(&cfg));
+            p.click(UpsHit::LinkLossOn);
+            let mut want = cfg.clone();
+            want.shutdown.on_link_loss = !saved;
+            match p.cmds.last().cloned() {
+                Some(UiCommand::ApplyConfig(_, c)) => assert_eq!(
+                    *c,
+                    ConfigChange::Ups {
+                        ups: want,
+                        password: None
+                    }
+                ),
+                other => panic!("{other:?}"),
+            }
+            // Busy: disabled. Failed: the switch shows the service's value again.
+            let panel = Rect::new(195, 0, 945, 900);
+            assert!(!switch(&p.build_settings(panel, 96, &m).0).unwrap().2);
+            p.apply(UiEvent::NetworkApplied(p.origin(), Err("no".into())));
+            assert!(
+                matches!(p.cmds.last(), Some(UiCommand::LoadUps(_))),
+                "read again after a failure"
+            );
+            assert_eq!(switch(&p.build_settings(panel, 96, &m).0).unwrap().1, saved);
+            p.apply(view(&cfg));
+            let (_, on, enabled) = switch(&p.build_settings(panel, 96, &m).0).unwrap();
+            assert!(on == saved && enabled);
+        }
+        cfg.shutdown.enabled = false;
+        p.apply(view(&cfg));
+        assert!(switch(&p.build_settings(Rect::new(195, 0, 945, 900), 96, &m).0).is_none());
+    }
+
+    /// Saving from the edit dialog keeps a saved `on_link_loss`.
+    #[test]
+    fn saving_keeps_the_link_loss_setting() {
+        let mut p = page();
+        for saved in [false, true] {
+            p.view.as_mut().unwrap().config.shutdown.on_link_loss = saved;
+            assert_eq!(p.current().unwrap().shutdown.on_link_loss, saved);
+        }
+    }
+
+    /// The countdown card says why it counts; a lost connection is never "battery low".
+    #[test]
+    fn countdown_card_names_the_reason() {
+        use nlm_core::ups::CountdownReason::{LinkLost, LowBattery};
+        let m = ApproxMeasure { dpi: 96 };
+        let mut p = page();
+        for (lang, reason, want) in [
+            (Lang::Zh, LowBattery, "UPS 電量不足：30 秒後關機"),
+            (Lang::En, LowBattery, "UPS battery low: Shut down in 30 s"),
+            (Lang::Ja, LowBattery, "UPS 残量低下：30 秒後にシャットダウン"),
+            (Lang::Zh, LinkLost, "停電期間失去 UPS 連線：30 秒後關機"),
+            (
+                Lang::En,
+                LinkLost,
+                "UPS connection lost during a power cut: Shut down in 30 s",
+            ),
+            (
+                Lang::Ja,
+                LinkLost,
+                "停電中に UPS との接続が失われました：30 秒後にシャットダウン",
+            ),
+        ] {
+            p.lang = lang;
+            p.view.as_mut().unwrap().status.countdown.as_mut().unwrap().reason = reason;
+            for width in [420, 945] {
+                let (els, _) = p.build(Rect::new(195, 0, width, 700), 96, &m);
+                let (r, font) = els
+                    .iter()
+                    .find_map(|e| match e {
+                        El::Text(r, t, font, _) | El::Para(r, t, font, _) if t == want => Some((*r, *font)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{want}"));
+                let card = els
+                    .iter()
+                    .find_map(|e| match e {
+                        El::Card(c) if c.contains(r.x, r.y) => Some(*c),
+                        _ => None,
+                    })
+                    .unwrap();
+                let longest = want.replace("30", "3600");
+                let lines = line_count(&m, &longest, font, r.w);
+                assert!(card.bottom() >= r.y + lines * 24, "{want} at {width}");
+                assert_eq!(
+                    lines > 1,
+                    els.iter().any(|e| matches!(e, El::Para(_, t, ..) if t == want)),
+                    "{want} wraps at {width}"
+                );
+            }
+        }
+    }
+
+    fn settings_view(password_set: bool) -> (UpsConfig, UiEvent) {
+        let mut cfg = UpsConfig {
+            enabled: true,
+            host: "192.168.137.92".into(),
+            ups_name: "qnapups".into(),
+            ..Default::default()
+        };
+        cfg.shutdown.enabled = true;
+        let ev = view_of(&cfg, password_set);
+        (cfg, ev)
+    }
+
+    fn view_of(cfg: &UpsConfig, password_set: bool) -> UiEvent {
+        UiEvent::Ups(Box::new(UpsView {
+            config: cfg.clone(),
+            status: UpsStatus {
+                password_set,
+                ..Default::default()
+            },
+            host: "192.168.137.1".parse().unwrap(),
+            reservations: Vec::new(),
+        }))
+    }
+
+    /// The password the last command would store (the outer None: keep what is stored).
+    fn sent_password(p: &UpsPage) -> Option<Option<String>> {
+        match p.cmds.last() {
+            Some(UiCommand::ApplyConfig(_, c)) => match &**c {
+                ConfigChange::Ups { password, .. } => password.clone(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Only the connection dialog stores a password: no switch and no other dialog may
+    /// overwrite the stored one with what happens to be in the box.
+    #[test]
+    fn only_the_connection_dialog_sends_the_password() {
+        for password_set in [true, false] {
+            for hit in [
+                UpsHit::Enabled,
+                UpsHit::ShutdownOn,
+                UpsHit::LinkLossOn,
+                UpsHit::SelfTestOn,
+            ] {
+                // The first load of a fresh page.
+                let mut p = UpsPage::settings(Lang::Zh);
+                p.connected = true;
+                p.apply(settings_view(password_set).1);
+                assert_eq!(p.form.text(UpsField::Password).is_empty(), password_set);
+                p.click(hit);
+                assert_eq!(sent_password(&p), None, "{hit:?} {password_set}");
+            }
+            for sect in [Sect::Shutdown, Sect::SelfTest] {
+                let mut p = UpsPage::settings(Lang::Zh);
+                p.connected = true;
+                p.apply(settings_view(password_set).1);
+                p.click(UpsHit::Edit(sect));
+                p.click(UpsHit::Save);
+                assert_eq!(sent_password(&p), None, "{sect:?} {password_set}");
+            }
+        }
+        let connection = |password_set: bool, typed: Option<&str>| {
+            let mut p = UpsPage::settings(Lang::Zh);
+            p.connected = true;
+            p.apply(settings_view(password_set).1);
+            p.click(UpsHit::Edit(Sect::Conn));
+            if let Some(t) = typed {
+                p.form.refresh(UpsField::Password, t);
+            }
+            p.click(UpsHit::Save);
+            sent_password(&p)
+        };
+        assert_eq!(connection(true, None), None);
+        assert_eq!(connection(true, Some("new")), Some(Some("new".into())));
+        // Nothing stored yet: QNAP's default is offered, and stored with the connection.
+        assert_eq!(connection(false, None), Some(Some(QNAP_PASSWORD.into())));
+    }
+
+    /// A password without a server: the dialog says it must be entered again with one. The
+    /// line has its place whether shown or not, stays inside the dialog, and is in the user's
+    /// language.
+    #[test]
+    fn a_password_without_a_server_is_explained() {
+        use UpsField::{Host, Password};
+        for (lang, want) in [
+            (Lang::Zh, "尚未設定位址；之後設定位址時，需重新輸入密碼。"),
+            (
+                Lang::En,
+                "No address is set. When you set one later, enter the password again.",
+            ),
+            (
+                Lang::Ja,
+                "アドレスが未設定です。後でアドレスを設定するときに、パスワードを再入力してください。",
+            ),
+        ] {
+            // The usual window and the narrowest one.
+            for (width, dpi) in [(945, 96), (685, 96), (685 * 3 / 2, 144)] {
+                let m = ApproxMeasure { dpi };
+                let panel = Rect::new(195, 0, width, 900 * dpi as i32 / 96);
+                // The line, and the place of everything else.
+                let look = |p: &UpsPage| {
+                    let mut els = p.modal(panel, dpi, &m).unwrap();
+                    let El::Dialog(dialog) = els[0] else { panic!() };
+                    let at = els.iter().position(|e| matches!(e, El::Para(_, t, ..) if t == want));
+                    let hint = at.map(|i| els.remove(i));
+                    if let Some(El::Para(r, t, font, _)) = &hint {
+                        assert!(r.x > dialog.x && r.right() < dialog.right() && r.bottom() < dialog.bottom());
+                        assert!(m.text_width(t, *font) <= r.w * (r.h / scale(18, dpi)), "{t}: {r:?}");
+                        // Between the password box and the next row.
+                        let overlaps = |o: &Rect| o.y < r.bottom() && r.y < o.bottom();
+                        let boxes = els.iter().filter_map(|e| match e {
+                            El::Input(o, ..) | El::Toggle(o, ..) | El::Button(o, ..) => Some(o),
+                            _ => None,
+                        });
+                        assert!(!boxes.into_iter().any(overlaps), "{r:?}");
+                    }
+                    let places: Vec<Rect> = els
+                        .iter()
+                        .filter_map(|e| match e {
+                            El::Dialog(r) | El::Input(r, ..) | El::Toggle(r, ..) | El::Button(r, ..) => Some(*r),
+                            _ => None,
+                        })
+                        .collect();
+                    (hint.is_some(), places)
+                };
+                let open = |stored: bool| {
+                    let mut p = UpsPage::settings(lang);
+                    p.connected = true;
+                    p.apply(view_of(&UpsConfig::default(), stored));
+                    p.click(UpsHit::Edit(Sect::Conn));
+                    p
+                };
+                // Stored, or only in the box (QNAP's is offered while none is stored).
+                let (shown, places) = look(&open(true));
+                assert!(shown);
+                let mut p = open(false);
+                assert_eq!(look(&p), (true, places.clone()));
+                p.form.refresh(Password, "");
+                assert_eq!(look(&p), (false, places.clone()), "nothing entered");
+                p.form.refresh(Password, "typed");
+                assert_eq!(look(&p), (true, places.clone()));
+                p.form.refresh(Host, "192.168.137.92");
+                assert_eq!(look(&p), (false, places.clone()));
+                p.form.refresh(Host, "  ");
+                assert_eq!(look(&p), (true, places.clone()), "blank is no address");
+                p.click(UpsHit::Cancel);
+                p.click(UpsHit::Edit(Sect::Shutdown));
+                assert!(!look(&p).0, "only the connection dialog");
+            }
+        }
+    }
+
+    /// Between asking for the settings and getting them, nothing is saved from the old copy.
+    #[test]
+    fn nothing_is_saved_from_a_copy_being_reloaded() {
+        let applies = |p: &UpsPage| {
+            p.cmds
+                .iter()
+                .filter(|c| matches!(c, UiCommand::ApplyConfig(..)))
+                .count()
+        };
+        let loads = |p: &UpsPage| p.cmds.iter().filter(|c| matches!(c, UiCommand::LoadUps(_))).count();
+        let (mut cfg, ev) = settings_view(true);
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.apply(ev);
+        // Saved, not read back yet: a second switch would undo the first.
+        p.click(UpsHit::LinkLossOn);
+        p.apply(UiEvent::NetworkApplied(p.origin(), Ok(Vec::new())));
+        for hit in [UpsHit::ShutdownOn, UpsHit::Enabled, UpsHit::SelfTestOn] {
+            p.click(hit);
+        }
+        p.click(UpsHit::Edit(Sect::Shutdown));
+        assert_eq!((applies(&p), p.editing), (1, None));
+        cfg.shutdown.on_link_loss = false;
+        p.apply(view_of(&cfg, true));
+        p.click(UpsHit::ShutdownOn);
+        assert_eq!(applies(&p), 2);
+        // Entering the page with a copy from before (trust_fsd changed elsewhere since).
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.apply(view_of(&cfg, true));
+        p.load();
+        p.click(UpsHit::LinkLossOn);
+        p.click(UpsHit::Edit(Sect::Shutdown));
+        assert_eq!((applies(&p), p.editing), (0, None));
+        cfg.shutdown.trust_fsd = true;
+        p.apply(view_of(&cfg, true));
+        p.click(UpsHit::LinkLossOn);
+        match p.cmds.last() {
+            Some(UiCommand::ApplyConfig(_, c)) => match &**c {
+                ConfigChange::Ups { ups, .. } => assert!(ups.shutdown.trust_fsd),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+        // The read fails: still nothing is saved; "read again" asks once more.
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.apply(view_of(&cfg, true));
+        p.load();
+        p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+        let before = loads(&p);
+        p.click(UpsHit::ShutdownOn);
+        assert_eq!((applies(&p), loads(&p)), (0, before));
+        p.click(UpsHit::Reload);
+        p.click(UpsHit::Reload);
+        assert_eq!(loads(&p), before + 1);
+        p.apply(view_of(&cfg, true));
+        p.click(UpsHit::ShutdownOn);
+        assert_eq!(applies(&p), 1);
+        // A status pushed by the service (it is back) reads again by itself, once.
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.apply(view_of(&cfg, true));
+        p.load();
+        p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+        let before = loads(&p);
+        p.apply(UiEvent::UpsStatus(Box::default()));
+        p.apply(UiEvent::UpsStatus(Box::default()));
+        assert_eq!(loads(&p), before + 1);
+    }
+
+    /// The countdown card keeps one height while the seconds count down, a wrapped one
+    /// pushes what follows down, and "cancel" stays where it can be clicked.
+    #[test]
+    fn countdown_card_height_and_cancel() {
+        let m = ApproxMeasure { dpi: 96 };
+        let mut p = page();
+        for lang in [Lang::Zh, Lang::En, Lang::Ja] {
+            p.lang = lang;
+            p.view.as_mut().unwrap().status.countdown.as_mut().unwrap().reason =
+                nlm_core::ups::CountdownReason::LinkLost;
+            for width in 420..=945 {
+                let panel = Rect::new(195, 0, width, 700);
+                let heights: Vec<(i32, i32)> = [3600, 100, 10, 9]
+                    .into_iter()
+                    .map(|secs| {
+                        p.view
+                            .as_mut()
+                            .unwrap()
+                            .status
+                            .countdown
+                            .as_mut()
+                            .unwrap()
+                            .remaining_secs = secs;
+                        let (els, h) = p.build(panel, 96, &m);
+                        let card = els
+                            .iter()
+                            .find_map(|e| match e {
+                                El::Card(c) => Some(c.h),
+                                _ => None,
+                            })
+                            .unwrap();
+                        (card, h)
+                    })
+                    .collect();
+                assert!(heights.windows(2).all(|w| w[0] == w[1]), "{width}: {heights:?}");
+                let (els, total) = p.build(panel, 96, &m);
+                let cards: Vec<Rect> = els
+                    .iter()
+                    .filter_map(|e| match e {
+                        El::Card(c) => Some(*c),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(cards[1].y, cards[0].bottom() + 8, "{width}");
+                let tall = cards[0].h - 64;
+                let mut idle = page();
+                idle.lang = lang;
+                idle.view.as_mut().unwrap().status.countdown = None;
+                let (_, without) = idle.build(panel, 96, &m);
+                assert_eq!(total, without + 64 + tall + 8, "{width}");
+                let cancel = els
+                    .iter()
+                    .find_map(|e| match e {
+                        El::Button(r, UpsHit::CancelShutdown, ..) => Some(*r),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(cards[0].contains(cancel.x, cancel.y));
+                assert_eq!(
+                    p.page_hit(cancel.x + 5, cancel.y + 5, panel, 96, &m),
+                    Some(Hit::Do(UpsHit::CancelShutdown))
+                );
+            }
+        }
+    }
+
+    /// Text that fits on one line is one line (no spare-margin wrapping), and a wrapped
+    /// switch row pushes the next card down.
+    #[test]
+    fn link_loss_row_wraps_only_when_needed() {
+        let m = ApproxMeasure { dpi: 96 };
+        let mut heights = Vec::new();
+        for lang in [Lang::Zh, Lang::En, Lang::Ja] {
+            for width in (360..=1200).step_by(3) {
+                let mut p = UpsPage::settings(lang);
+                p.connected = true;
+                p.apply(settings_view(true).1);
+                let panel = Rect::new(60, 0, width, 900);
+                let (els, total) = p.build_settings(panel, 96, &m);
+                for e in &els {
+                    if let El::Para(r, t, font, _) = e {
+                        assert!(m.text_width(t, *font) > r.w, "{t} fits at {width}");
+                    }
+                }
+                let sw = els
+                    .iter()
+                    .find_map(|e| match e {
+                        El::Toggle(r, UpsHit::LinkLossOn, ..) => Some(*r),
+                        _ => None,
+                    })
+                    .unwrap();
+                let cards: Vec<Rect> = els
+                    .iter()
+                    .filter_map(|e| match e {
+                        El::Card(c) => Some(*c),
+                        _ => None,
+                    })
+                    .collect();
+                let i = cards.iter().position(|c| c.contains(sw.x, sw.y)).unwrap();
+                let gap = scale(m::CARD_GAP, 96).max(12);
+                assert_eq!(cards[i + 1].y, cards[i].bottom() + gap, "{width}");
+                heights.push((lang, width, cards[i].h, total - cards[i].h));
+            }
+            // Wrapping changes the card's height only; the rest of the page moves with it.
+            let this: Vec<_> = heights.iter().filter(|h| h.0 == lang).collect();
+            assert!(this.first().unwrap().2 >= this.last().unwrap().2);
+        }
+    }
+
+    /// A failed read is said so on the page with a "read again" button; what saves is greyed
+    /// until a read succeeds. A normal reload changes nothing visible.
+    #[test]
+    fn a_failed_read_is_shown_and_can_be_retried() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 900);
+        let message = |els: &[El<UpsHit, UpsField>], want: &str| {
+            els.iter()
+                .any(|e| matches!(e, El::Text(_, t, ..) | El::Para(_, t, ..) if t == want))
+        };
+        let retry = |els: &[El<UpsHit, UpsField>]| {
+            els.iter().find_map(|e| match e {
+                El::Subtle(r, UpsHit::Reload, label, on) => Some((*r, label.clone(), *on)),
+                _ => None,
+            })
+        };
+        // The enabled state of everything that saves.
+        let saving = |els: &[El<UpsHit, UpsField>]| -> Vec<bool> {
+            els.iter()
+                .filter_map(|e| match e {
+                    El::Toggle(_, _, _, on) => Some(*on),
+                    El::Subtle(_, UpsHit::Edit(_), _, on) => Some(*on),
+                    El::Confirm(_, UpsHit::Save, _, _, on) => Some(*on),
+                    _ => None,
+                })
+                .collect()
+        };
+        let loads = |p: &UpsPage| p.cmds.iter().filter(|c| matches!(c, UiCommand::LoadUps(_))).count();
+        for (lang, want, button) in [
+            (Lang::Zh, "無法讀取 UPS 設定：pipe", "重新讀取"),
+            (Lang::En, "Cannot read the UPS settings: pipe", "Read again"),
+            (Lang::Ja, "UPS の設定を読み取れません：pipe", "再読み込み"),
+        ] {
+            // The very first read fails: there is nothing to show but the message.
+            let mut p = UpsPage::settings(lang);
+            p.connected = true;
+            p.load();
+            p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+            let els = p.build_settings(panel, 96, &m).0;
+            assert!(message(&els, want), "{want}");
+            let (r, label, on) = retry(&els).expect("a retry button");
+            assert!((label.as_str(), on) == (button, true));
+            assert_eq!(
+                p.page_hit(r.x + 3, r.y + 3, panel, 96, &m),
+                Some(Hit::Do(UpsHit::Reload))
+            );
+            p.click(UpsHit::Reload);
+            assert_eq!(loads(&p), 2);
+            // Asked: the button waits, the message stays until the answer.
+            let els = p.build_settings(panel, 96, &m).0;
+            assert!(message(&els, want) && !retry(&els).unwrap().2);
+            p.apply(settings_view(true).1);
+            let els = p.build_settings(panel, 96, &m).0;
+            assert!(!message(&els, want) && retry(&els).is_none());
+            assert!(saving(&els).iter().all(|on| *on));
+            // A normal reload looks the same as before.
+            p.load();
+            let els = p.build_settings(panel, 96, &m).0;
+            assert!(saving(&els).iter().all(|on| *on) && retry(&els).is_none());
+            // With settings on the page, a failed reload greys what would save them.
+            p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+            let els = p.build_settings(panel, 96, &m).0;
+            assert_eq!(saving(&els), [false; 6]);
+            // Not connected: the button cannot be used.
+            p.connected = false;
+            assert!(!retry(&p.build_settings(panel, 96, &m).0).unwrap().2);
+        }
+        // In an open dialog (a save failed, then the read after it): the same there.
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.apply(settings_view(true).1);
+        p.click(UpsHit::Edit(Sect::Shutdown));
+        p.click(UpsHit::Save);
+        p.apply(UiEvent::NetworkApplied(p.origin(), Err("no".into())));
+        p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+        let els = p.edit_dialog(panel, 96, &m).unwrap();
+        assert!(message(&els, "無法讀取 UPS 設定：pipe"));
+        assert!(retry(&els).unwrap().2);
+        assert_eq!(saving(&els), [false]);
+    }
+
+    /// After a failed save the dialog keeps what was typed and saves again only from the
+    /// settings read after it.
+    #[test]
+    fn saving_again_waits_for_the_read() {
+        let applies = |p: &UpsPage| {
+            p.cmds
+                .iter()
+                .filter(|c| matches!(c, UiCommand::ApplyConfig(..)))
+                .count()
+        };
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.apply(settings_view(true).1);
+        p.click(UpsHit::Edit(Sect::Shutdown));
+        p.form.refresh(UpsField::Delay, "77");
+        p.click(UpsHit::Save);
+        p.apply(UiEvent::NetworkApplied(p.origin(), Err("no".into())));
+        p.click(UpsHit::Save);
+        assert_eq!(applies(&p), 1);
+        p.apply(settings_view(true).1);
+        assert_eq!(p.form.text(UpsField::Delay), "77");
+        p.click(UpsHit::Save);
+        assert_eq!(applies(&p), 2);
+    }
+
+    /// (box, the limits, beyond them, the message in Chinese, English and Japanese)
+    type Case = (UpsField, [&'static str; 2], [&'static str; 2], [&'static str; 3]);
+
+    /// The three numbers of the automatic shutdown.
+    const CASES: [Case; 3] = [
+        (
+            UpsField::Battery,
+            ["1", "100"],
+            ["0", "101"],
+            [
+                "電量低於：允許範圍為 1～100 %",
+                "Charge below: allowed range 1–100 %",
+                "残量がこれ未満：指定できる範囲は 1～100 %",
+            ],
+        ),
+        (
+            UpsField::Runtime,
+            ["30", "7200"],
+            ["29", "7201"],
+            [
+                "剩餘時間低於：允許範圍為 30～7200 秒",
+                "Runtime below: allowed range 30–7200 s",
+                "残り時間がこれ未満：指定できる範囲は 30～7200 秒",
+            ],
+        ),
+        (
+            UpsField::Delay,
+            ["10", "3600"],
+            ["9", "3601"],
+            [
+                "倒數：允許範圍為 10～3600 秒",
+                "Countdown: allowed range 10–3600 s",
+                "カウントダウン：指定できる範囲は 10～3600 秒",
+            ],
+        ),
+    ];
+
+    /// The dialog names the box and its limits in the language of the program, in full, and
+    /// saves nothing, whatever was typed or pasted.
+    #[test]
+    fn shutdown_numbers_outside_the_limits_are_refused() {
+        let odd = [
+            "",
+            "   ",
+            "abc",
+            "-5",
+            "1.5",
+            "50%",
+            "５０",
+            "5 0",
+            "4294967296",
+            "99999999999999999999",
+            "10000",
+        ];
+        for (i, l) in [Lang::Zh, Lang::En, Lang::Ja].into_iter().enumerate() {
+            for (field, limits, beyond, text) in CASES {
+                let open = || {
+                    let mut p = UpsPage::settings(l);
+                    p.connected = true;
+                    p.apply(settings_view(true).1);
+                    p.cmds.clear();
+                    p.click(UpsHit::Edit(Sect::Shutdown));
+                    p
+                };
+                let typed = |value: &str| {
+                    let mut p = open();
+                    let input = p.form.inputs.get_mut(&field).unwrap();
+                    input.set_text("");
+                    input.key(&ti::Key::Paste(value.into()));
+                    p
+                };
+                for bad in odd.into_iter().chain(beyond) {
+                    let mut p = typed(bad);
+                    p.click(UpsHit::Save);
+                    assert!(p.cmds.is_empty(), "{field:?} {bad:?}");
+                    // It fits, also in a narrow window and enlarged.
+                    for (w, dpi) in [(945, 96), (600, 96), (945, 144)] {
+                        let m = ApproxMeasure { dpi };
+                        let els = p.modal(Rect::new(195, 0, w, 900), dpi, &m).unwrap();
+                        let r = els
+                            .iter()
+                            .find_map(|e| match e {
+                                El::Text(r, t, ..) if t == text[i] => Some(*r),
+                                _ => None,
+                            })
+                            .expect("shown");
+                        assert!(m.text_width(text[i], Font::Caption) <= r.w, "{l:?} {field:?} {w} {dpi}");
+                    }
+                }
+                for good in limits {
+                    let mut p = typed(good);
+                    p.click(UpsHit::Save);
+                    assert!(
+                        matches!(p.cmds.last(), Some(UiCommand::ApplyConfig(..))),
+                        "{field:?} {good}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Digits only, and any number of zeros in front.
+    #[test]
+    fn how_shutdown_numbers_are_written() {
+        for (field, limits, _, text) in CASES {
+            let save = |value: String| {
+                let mut p = UpsPage::settings(Lang::Zh);
+                p.connected = true;
+                p.apply(settings_view(true).1);
+                p.cmds.clear();
+                p.click(UpsHit::Edit(Sect::Shutdown));
+                p.form.refresh(field, &value);
+                p.click(UpsHit::Save);
+                p
+            };
+            let p = save(format!("000{}", limits[1]));
+            let Some(UiCommand::ApplyConfig(_, c)) = p.cmds.last() else {
+                panic!("{field:?}: {:?}", p.result)
+            };
+            let ConfigChange::Ups { ups, .. } = &**c else {
+                panic!("{c:?}")
+            };
+            let n = NUMBERS.iter().find(|n| n.0 == field).unwrap().1;
+            assert_eq!(n.of(&mut ups.shutdown.clone()).to_string(), limits[1]);
+            let p = save(format!("+{}", limits[1]));
+            assert!(p.cmds.is_empty(), "{field:?}");
+            assert!(notes(&p).contains(&text[0].to_string()), "{field:?}");
+        }
+    }
+
+    /// The error texts the dialog shows.
+    fn notes(p: &UpsPage) -> Vec<String> {
+        let m = ApproxMeasure { dpi: 96 };
+        let els = p.modal(Rect::new(195, 0, 945, 900), 96, &m).unwrap();
+        els.iter()
+            .filter_map(|e| match e {
+                El::Text(_, t, _, Tone::Err) if !t.is_empty() => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The message follows the boxes, also after a refused save: corrected, it is gone. The
+    /// result of a save stays until the next one.
+    #[test]
+    fn a_corrected_number_has_no_message() {
+        for (field, limits, beyond, text) in CASES {
+            let mut p = UpsPage::settings(Lang::Zh);
+            p.connected = true;
+            p.apply(settings_view(true).1);
+            p.click(UpsHit::Edit(Sect::Shutdown));
+            assert!(notes(&p).is_empty());
+            for wrong in beyond {
+                p.form.refresh(field, wrong);
+                assert_eq!(notes(&p), [text[0]], "{field:?} before saving");
+                p.click(UpsHit::Save);
+                assert_eq!(notes(&p), [text[0]], "{field:?}");
+                p.form.refresh(field, limits[0]);
+                assert!(notes(&p).is_empty(), "{field:?}: {:?}", notes(&p));
+            }
+            p.click(UpsHit::Save);
+            p.apply(UiEvent::NetworkApplied(p.origin(), Err("已取消".into())));
+            assert_eq!(notes(&p), ["已取消"]);
+            p.form.refresh(field, limits[1]);
+            assert_eq!(notes(&p), ["已取消"], "{field:?}: typing does not hide it");
+        }
+    }
+
+    /// The connection dialog in the smallest and the usual window: the boxes and buttons stay
+    /// inside, and the message beside the buttons is translated and fits.
+    #[test]
+    fn the_connection_dialog_fits_the_window() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panels = [Rect::new(228, 44, 643, 567), Rect::new(228, 44, 903, 857)];
+        for (l, panel) in [Lang::Zh, Lang::En, Lang::Ja]
+            .into_iter()
+            .flat_map(|l| panels.map(|p| (l, p)))
+        {
+            for (field, bad) in [
+                (UpsField::Host, ""),
+                (UpsField::Port, "0"),
+                (UpsField::Name, "a b"),
+                (UpsField::Poll, "61"),
+                (UpsField::Poll, "x"),
+            ] {
+                let mut p = {
+                    let mut p = UpsPage::settings(l);
+                    p.connected = true;
+                    p.apply(settings_view(true).1);
+                    p
+                };
+                p.click(UpsHit::Edit(Sect::Conn));
+                p.form.refresh(field, bad);
+                let e = p.current().unwrap_err();
+                assert!(!e.starts_with("UPS:"), "{l:?} {field:?}: {e}");
+                let els = p.edit_dialog(panel, 96, &m).unwrap();
+                let El::Dialog(d) = els[0] else { panic!() };
+                for el in &els {
+                    if let El::Input(r, ..) | El::Button(r, ..) | El::Confirm(r, ..) = el {
+                        assert!(r.x >= d.x + 14 && r.right() <= d.right() - 14, "{l:?}: {r:?} in {d:?}");
+                    }
+                }
+                let r = els
+                    .iter()
+                    .find_map(|el| match el {
+                        El::Text(r, t, _, Tone::Err) if *t == e => Some(*r),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(m.text_width(&e, Font::Caption) <= r.w, "{l:?} {field:?}: {e}");
+            }
+        }
+    }
+
+    /// With room for both, the address box keeps its width.
+    #[test]
+    fn the_address_box_keeps_its_width() {
+        let m = ApproxMeasure { dpi: 96 };
+        let mut p = {
+            let mut p = UpsPage::settings(Lang::Zh);
+            p.connected = true;
+            p.apply(settings_view(true).1);
+            p
+        };
+        p.click(UpsHit::Edit(Sect::Conn));
+        let els = p.edit_dialog(Rect::new(228, 44, 903, 857), 96, &m).unwrap();
+        assert!(els
+            .iter()
+            .any(|e| matches!(e, El::Input(r, UpsField::Host, _) if r.w == 220)));
+    }
+
+    /// The message does not move the boxes while typing.
+    #[test]
+    fn the_shutdown_dialog_keeps_its_size() {
+        let m = ApproxMeasure { dpi: 96 };
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.apply(settings_view(true).1);
+        p.click(UpsHit::Edit(Sect::Shutdown));
+        let place = |p: &UpsPage| match p.modal(Rect::new(195, 0, 945, 900), 96, &m).unwrap()[0] {
+            El::Dialog(r) => r,
+            _ => panic!(),
+        };
+        let before = place(&p);
+        p.form.refresh(UpsField::Delay, "");
+        assert_eq!(place(&p), before);
+    }
+
+    /// Numbers stored while the automatic shutdown was off: switching it on opens the dialog
+    /// with the message instead of saving. Everything else saves them as they are.
+    #[test]
+    fn switching_on_with_numbers_outside_the_limits() {
+        for monitoring in [true, false] {
+            let (mut cfg, _) = settings_view(true);
+            cfg.enabled = monitoring;
+            cfg.shutdown = ShutdownPolicy {
+                enabled: false,
+                battery_percent: 1000,
+                runtime_secs: 1_000_000,
+                delay_secs: 36_000,
+                trust_fsd: true,
+                ..Default::default()
+            };
+            let open = || {
+                let mut p = UpsPage::settings(Lang::Zh);
+                p.connected = true;
+                p.apply(view_of(&cfg, true));
+                p.cmds.clear();
+                p
+            };
+            let mut p = open();
+            p.click(UpsHit::ShutdownOn);
+            assert_eq!(p.editing, Some(Sect::Shutdown));
+            assert!(p.cmds.is_empty());
+            // As stored, not cut to something that would pass.
+            assert_eq!(p.form.text(UpsField::Delay), "36000");
+            assert_eq!(p.current().unwrap_err(), CASES[0].3[0]);
+            for (field, limits, ..) in CASES {
+                p.form.refresh(field, limits[1]);
+            }
+            p.click(UpsHit::Save);
+            let sent = |p: &UpsPage| match p.cmds.last() {
+                Some(UiCommand::ApplyConfig(_, c)) => match &**c {
+                    ConfigChange::Ups { ups, .. } => ups.clone(),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            };
+            let s = sent(&p).shutdown;
+            assert!(s.enabled && s.trust_fsd);
+            assert_eq!((s.battery_percent, s.runtime_secs, s.delay_secs), (100, 7200, 3600));
+            // Cancelled: the switch is off again, and nothing was sent.
+            let mut p = open();
+            p.click(UpsHit::ShutdownOn);
+            p.click(UpsHit::Cancel);
+            assert!(p.cmds.is_empty() && p.editing.is_none() && !p.shutdown_on);
+            // Other switches and dialogs do not mind, and do not change them.
+            let mut p = open();
+            p.click(UpsHit::LinkLossOn);
+            assert_eq!(sent(&p).shutdown.delay_secs, 36_000);
+            for sect in [Sect::Conn, Sect::SelfTest] {
+                let mut p = open();
+                p.click(UpsHit::Edit(sect));
+                p.click(UpsHit::Save);
+                assert_eq!(sent(&p).shutdown, cfg.shutdown, "{sect:?}");
+            }
+        }
+    }
+
+    fn texts(els: &[El<UpsHit, UpsField>]) -> Vec<String> {
+        els.iter()
+            .filter_map(|e| match e {
+                El::Text(_, t, ..) | El::Para(_, t, ..) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn load_count(p: &UpsPage) -> usize {
+        p.cmds.iter().filter(|c| matches!(c, UiCommand::LoadUps(_))).count()
+    }
+
+    /// Every save ends with its own answer, so an error arriving meanwhile is another
+    /// request's: it changes nothing.
+    #[test]
+    fn an_error_while_saving_is_not_the_answer() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 900);
+        let cancelled = "已取消（未允許系統管理員權限）";
+        for answer in [Ok(Vec::new()), Err(cancelled.to_string())] {
+            let mut p = UpsPage::settings(Lang::Zh);
+            p.connected = true;
+            p.apply(settings_view(true).1);
+            p.click(UpsHit::Edit(Sect::Shutdown));
+            p.click(UpsHit::Save);
+            p.apply(UiEvent::Error(Asked::Other, "history".into()));
+            let shown = texts(&p.edit_dialog(panel, 96, &m).unwrap());
+            assert!(shown.iter().any(|t| t == "儲存中…"), "{shown:?}");
+            assert!(!shown.iter().any(|t| t.contains("history")));
+            assert_eq!(load_count(&p), 0);
+            p.apply(UiEvent::NetworkApplied(p.origin(), answer.clone()));
+            assert_eq!(load_count(&p), 1);
+            match answer {
+                Ok(_) => {
+                    assert!(p.edit_dialog(panel, 96, &m).is_none());
+                    let shown = texts(&p.build_settings(panel, 96, &m).0);
+                    assert!(!shown.iter().any(|t| t.contains("history") || t == "儲存中…"));
+                }
+                Err(_) => {
+                    let shown = texts(&p.edit_dialog(panel, 96, &m).unwrap());
+                    assert!(shown.iter().any(|t| t == cancelled), "{shown:?}");
+                }
+            }
+        }
+    }
+
+    /// A read still in flight that fails during a calibration reset is not lost: the reset's
+    /// answer, either way, reads again.
+    #[test]
+    fn a_calibration_answer_reads_again() {
+        for answer in [Ok(Vec::new()), Err("已取消".to_string())] {
+            let mut p = UpsPage::settings(Lang::Zh);
+            p.connected = true;
+            p.apply(settings_view(true).1);
+            p.load();
+            p.click(UpsHit::ResetCalibration);
+            p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+            assert!(p.busy);
+            // Not noted as a failed read either: the answer reads again.
+            assert!(!p.load_failed && p.load_error.why().is_none());
+            p.apply(UiEvent::UpsCalibrationReset(answer));
+            assert!(!p.busy);
+            assert_eq!(load_count(&p), 2);
+            p.apply(settings_view(true).1);
+            p.click(UpsHit::ShutdownOn);
+            assert!(matches!(p.cmds.last(), Some(UiCommand::ApplyConfig(..))));
+        }
+    }
+
+    /// Status pushes retry a failed read once; after that it is "read again". A successful
+    /// read starts over.
+    #[test]
+    fn a_status_push_retries_a_failed_read_once() {
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        let push = |p: &mut UpsPage| p.apply(UiEvent::UpsStatus(Box::default()));
+        for _ in 0..2 {
+            p.load();
+            p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+            let before = load_count(&p);
+            push(&mut p);
+            assert_eq!(load_count(&p), before + 1);
+            for _ in 0..3 {
+                p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+                push(&mut p);
+            }
+            assert_eq!(load_count(&p), before + 1);
+            p.click(UpsHit::Reload);
+            assert_eq!(load_count(&p), before + 2);
+            p.apply(settings_view(true).1);
+        }
+    }
+
+    /// The read error does not hide what a save or a calibration reset answered.
+    #[test]
+    fn a_read_error_keeps_the_result_visible() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 900);
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.apply(settings_view(true).1);
+        p.click(UpsHit::ResetCalibration);
+        p.apply(UiEvent::UpsCalibrationReset(Err("已取消".into())));
+        p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+        let shown = texts(&p.build_settings(panel, 96, &m).0);
+        assert!(shown.iter().any(|t| t == "已取消"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "無法讀取 UPS 設定：pipe"));
+    }
+
+    /// Samples every `hours` minutes over the last `hours` hours.
+    fn samples_over(hours: i64) -> Vec<UpsSample> {
+        let now = now_secs();
+        (0..=60)
+            .map(|i| UpsSample {
+                ts: now - hours * 3600 + i * hours * 60,
+                status: "OL".into(),
+                charge: Some(90.0),
+                load: Some(20.0),
+                input_voltage: Some(110.0),
+                output_voltage: Some(110.0),
+            })
+            .collect()
+    }
+
+    /// What the history charts say in place of their lines.
+    fn chart_notes(p: &UpsPage) -> Vec<(String, Tone)> {
+        let m = ApproxMeasure { dpi: 96 };
+        p.build(Rect::new(195, 0, 945, 700), 96, &m)
+            .0
+            .into_iter()
+            .filter_map(|e| match e {
+                El::Center(_, t, _, tone) => Some((t, tone)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The read-outs of the history charts (one each while they show lines).
+    fn chart_probes(p: &UpsPage) -> usize {
+        let m = ApproxMeasure { dpi: 96 };
+        p.build(Rect::new(195, 0, 945, 700), 96, &m)
+            .0
+            .iter()
+            .filter(|e| matches!(e, El::Probe(_)))
+            .count()
+    }
+
+    /// S6: a history that cannot be read is said so on the charts, with the reason, and not
+    /// shown as a period without samples; the next history that arrives is drawn again.
+    #[test]
+    fn a_failed_history_read_is_said_on_the_charts() {
+        let empty = [
+            "這段時間沒有記錄。",
+            "No samples in this range.",
+            "この期間の記録はありません。",
+        ];
+        for (lang, want) in [
+            (Lang::Zh, "無法讀取歷史記錄：database is locked"),
+            (Lang::En, "Cannot read the history: database is locked"),
+            (Lang::Ja, "履歴を読み取れません：database is locked"),
+        ] {
+            let mut p = page();
+            p.lang = lang;
+            p.apply(UiEvent::UpsHistory(samples_over(6), UpsStats::default()));
+            assert_eq!(chart_probes(&p), 2);
+            p.apply(UiEvent::UpsHistoryFailed("database is locked".into()));
+            let notes = chart_notes(&p);
+            assert_eq!(
+                notes.iter().filter(|n| **n == (want.to_string(), Tone::Err)).count(),
+                2,
+                "{notes:?}"
+            );
+            assert!(!notes.iter().any(|n| empty.contains(&n.0.as_str())), "{notes:?}");
+            // Nothing of the history read before is drawn under the message.
+            assert_eq!(chart_probes(&p), 0);
+            p.apply(UiEvent::UpsHistory(samples_over(6), UpsStats::default()));
+            assert!(!chart_notes(&p).iter().any(|n| n.0 == want));
+            assert_eq!(chart_probes(&p), 2);
+        }
+        // The statistics are unknown, not zero.
+        let m = ApproxMeasure { dpi: 96 };
+        let after = |p: &UpsPage, label: &str| {
+            let shown = texts(&p.build(Rect::new(195, 0, 945, 700), 96, &m).0);
+            let at = shown.iter().position(|t| t == label).expect(label);
+            shown[at + 1..at + 3].to_vec()
+        };
+        let mut p = page();
+        p.apply(UiEvent::UpsHistory(Vec::new(), UpsStats::default()));
+        assert_eq!(after(&p, "停電次數"), ["0", "電池供電 0 分 0 秒"]);
+        p.apply(UiEvent::UpsHistoryFailed("timeout".into()));
+        assert_eq!(after(&p, "停電次數"), ["—", "電池供電 —"]);
+        // A range that could not be read leaves nothing to rearrange from.
+        let mut p = page();
+        p.apply(UiEvent::UpsHistory(samples_over(6), UpsStats::default()));
+        p.click(UpsHit::Range(3));
+        assert!(p.morph_from.is_some());
+        p.apply(UiEvent::UpsHistoryFailed("timeout".into()));
+        assert!(p.morph_from.is_none() && p.morph.is_none());
+    }
+
+    /// S6: the settings and the history are read apart. Either may fail without the other.
+    #[test]
+    fn settings_and_history_fail_apart() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 900);
+        let unread = "無法讀取 UPS 設定：pipe";
+        let applies = |p: &UpsPage| {
+            p.cmds
+                .iter()
+                .filter(|c| matches!(c, UiCommand::ApplyConfig(..)))
+                .count()
+        };
+        // The history fails: the settings are read, shown as usable and can be saved.
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.load();
+        p.apply(settings_view(true).1);
+        p.apply(UiEvent::UpsHistoryFailed("database is locked".into()));
+        let els = p.build_settings(panel, 96, &m).0;
+        assert!(els.iter().all(|e| !matches!(e, El::Toggle(_, _, _, false))));
+        assert!(!texts(&els).iter().any(|t| t.contains("database is locked")));
+        p.click(UpsHit::LinkLossOn);
+        assert_eq!(applies(&p), 1);
+        // The settings fail: nothing is saved, the history is drawn all the same.
+        let mut p = page();
+        p.load();
+        p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+        p.apply(UiEvent::UpsHistory(samples_over(6), UpsStats::default()));
+        assert_eq!(chart_probes(&p), 2);
+        p.click(UpsHit::LinkLossOn);
+        assert_eq!(applies(&p), 0);
+        // Both fail: each place says its own reason.
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.load();
+        p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+        p.apply(UiEvent::UpsHistoryFailed("timeout".into()));
+        let shown = texts(&p.build_settings(panel, 96, &m).0);
+        assert!(shown.iter().any(|t| t == unread), "{shown:?}");
+        assert!(!shown.iter().any(|t| t.contains("timeout")));
+        let mut p = page();
+        p.load();
+        p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+        p.apply(UiEvent::UpsHistoryFailed("timeout".into()));
+        assert!(chart_notes(&p).iter().any(|n| n.0 == "無法讀取歷史記錄：timeout"));
+        p.click(UpsHit::LinkLossOn);
+        assert_eq!(applies(&p), 0);
+    }
+
     #[test]
     fn countdown_settings_and_apply() {
         let m = ApproxMeasure { dpi: 96 };
@@ -3163,7 +4764,10 @@ mod tests {
         let hit = p.page_hit(cancel.x + 5, cancel.y + 5, panel, 96, &m).unwrap();
         assert_eq!(hit, Hit::Do(UpsHit::CancelShutdown));
         p.page_up(hit);
-        assert_eq!(p.cmds.last(), Some(&UiCommand::CancelShutdown));
+        assert_eq!(
+            p.cmds.last(),
+            Some(&UiCommand::Operate(Origin::Ups, Operation::CancelShutdown))
+        );
         // Settings: enabling without a server is an error; with one it applies.
         assert!(!p.dirty());
         // The monitoring switch without a server opens the connection card instead of saving.
@@ -3171,7 +4775,7 @@ mod tests {
         p.click(UpsHit::Enabled);
         assert_eq!(p.editing, Some(Sect::Conn));
         assert_eq!(p.cmds.len(), before);
-        assert!(p.current().unwrap_err().contains("NUT server"));
+        assert_eq!(p.current().unwrap_err(), "伺服器位址不正確");
         // QNAP's account is filled in; the clear button restores it.
         assert_eq!(p.form.text(UpsField::User), "admin");
         assert_eq!(p.form.text(UpsField::Password), "123456");
@@ -3198,7 +4802,7 @@ mod tests {
             .any(|e| matches!(e, El::Confirm(_, UpsHit::Save, _, true, true))));
         p.click(UpsHit::Save);
         match p.cmds.last().cloned() {
-            Some(UiCommand::ApplyConfig(c)) => match *c {
+            Some(UiCommand::ApplyConfig(_, c)) => match *c {
                 ConfigChange::Ups { ups, password } => {
                     assert!(ups.enabled);
                     assert_eq!(
@@ -3211,7 +4815,7 @@ mod tests {
             },
             c => panic!("{c:?}"),
         }
-        p.apply(UiEvent::NetworkApplied(Ok(vec![])));
+        p.apply(UiEvent::NetworkApplied(p.origin(), Ok(vec![])));
         assert_eq!(p.editing, None);
         // Power commands need a second click; others run at once.
         p.apply(UiEvent::UpsCommands(Ok(vec![
@@ -3364,5 +4968,136 @@ mod tests {
         p.range = 5;
         let (els, _) = p.build(panel, 96, &m);
         assert!(!els.iter().any(|e| matches!(e, El::Zone(..))));
+    }
+
+    /// The settings read and a save under way, on the state page or the one under Settings.
+    /// Whether `p` is waiting for the answer to a save (for the control center's tests).
+    pub(crate) fn is_saving(p: &UpsPage) -> bool {
+        p.busy
+    }
+
+    pub(crate) fn saving(settings: bool) -> UpsPage {
+        let mut p = if settings {
+            UpsPage::settings(Lang::Zh)
+        } else {
+            UpsPage::new(Lang::Zh)
+        };
+        p.connected = true;
+        p.apply(settings_view(true).1);
+        p.click(UpsHit::LinkLossOn);
+        assert!(p.busy);
+        p
+    }
+
+    /// S10: another page's answer to its save is not this page's; nor is the other
+    /// instance's (the state page and the one under Settings save apart).
+    #[test]
+    fn another_pages_answer_is_not_this_pages() {
+        for (settings, own) in [(false, Origin::Ups), (true, Origin::UpsSettings)] {
+            let mut p = saving(settings);
+            assert_eq!(p.origin(), own);
+            assert!(matches!(p.cmds.last(), Some(UiCommand::ApplyConfig(o, _)) if *o == own));
+            let loads = p.cmds.len();
+            for other in Origin::ALL.into_iter().filter(|o| *o != own) {
+                p.apply(UiEvent::NetworkApplied(other, Err("another page".into())));
+            }
+            assert!(p.busy && p.result.is_none());
+            assert_eq!(p.cmds.len(), loads, "nothing is read again yet");
+            p.apply(UiEvent::NetworkApplied(own, Err("已取消".into())));
+            assert!(!p.busy);
+            assert_eq!(p.result, Some(Err("已取消".into())));
+        }
+    }
+
+    /// A failed read of the settings is this page's only when the error is of that kind: an
+    /// error of another request while the page reads leaves it waiting for its own answer.
+    #[test]
+    fn only_a_failed_ups_read_is_a_failed_read() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 900);
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.apply(settings_view(true).1);
+        p.load();
+        for kind in Asked::ALL.into_iter().filter(|k| *k != Asked::Ups) {
+            p.apply(UiEvent::Error(kind, "another request".into()));
+        }
+        assert!(!p.load_failed && p.load_error.why().is_none());
+        assert!(!texts(&p.build_settings(panel, 96, &m).0)
+            .iter()
+            .any(|t| t.contains("another request")));
+        // Its own answer still ends the read, either way.
+        p.apply(UiEvent::Error(Asked::Ups, "pipe".into()));
+        assert!(p.load_failed);
+        assert!(texts(&p.build_settings(panel, 96, &m).0)
+            .iter()
+            .any(|t| t == "無法讀取 UPS 設定：pipe"));
+        p.click(UpsHit::Reload);
+        p.apply(settings_view(true).1);
+        p.click(UpsHit::ShutdownOn);
+        assert!(matches!(p.cmds.last(), Some(UiCommand::ApplyConfig(..))));
+    }
+
+    /// The connection test and the searches are answered by their own events, a failure
+    /// included: an error of another request does not end the wait.
+    #[test]
+    fn a_test_ends_with_its_own_answer() {
+        let mut p = UpsPage::settings(Lang::Zh);
+        p.connected = true;
+        p.apply(settings_view(true).1);
+        p.click(UpsHit::Edit(Sect::Conn));
+        p.click(UpsHit::Test);
+        assert!(matches!(p.cmds.last(), Some(UiCommand::UpsTest { .. })));
+        for kind in Asked::ALL {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert!(p.working && p.test.is_none());
+        p.apply(UiEvent::UpsTested(Err("login failed".into())));
+        assert!(!p.working);
+        assert_eq!(p.test, Some(Err("login failed".into())));
+    }
+
+    /// The line of a failed read slides in and out, on the settings page and in its dialogs.
+    #[test]
+    fn the_message_of_a_failed_read_slides() {
+        for sect in [None, Some(Sect::Conn), Some(Sect::Shutdown), Some(Sect::SelfTest)] {
+            crate::form::notice_checks::check(
+                || {
+                    let mut p = UpsPage::settings(Lang::Zh);
+                    p.connected = true;
+                    p.apply(settings_view(true).1);
+                    if let Some(s) = sect {
+                        p.click(UpsHit::Edit(s));
+                        assert!(p.editing.is_some());
+                    }
+                    p
+                },
+                |p, why| {
+                    p.load();
+                    p.apply(UiEvent::Error(Asked::Ups, why.into()));
+                },
+                |p| {
+                    p.load();
+                    p.apply(settings_view(true).1);
+                },
+                Some(UpsHit::Reload),
+            );
+        }
+    }
+
+    /// So does the line of a failed "cancel" on the state page.
+    #[test]
+    fn the_message_of_a_failed_operation_slides() {
+        crate::form::notice_checks::check(
+            || {
+                let mut p = UpsPage::new(Lang::Zh);
+                p.connected = true;
+                p.apply(settings_view(true).1);
+                p
+            },
+            |p, why| p.apply(UiEvent::Operated(Origin::Ups, Err(why.into()))),
+            |p| p.apply(UiEvent::Operated(Origin::Ups, Ok(()))),
+            None,
+        );
     }
 }

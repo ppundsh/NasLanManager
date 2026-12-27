@@ -38,6 +38,52 @@ pub fn tokenize(line: &str) -> Vec<String> {
     out
 }
 
+/// The longest variable name and value kept, in characters.
+const MAX_NAME: usize = 128;
+const MAX_VALUE: usize = 512;
+/// The longest error code; the real ones are short words.
+const MAX_CODE: usize = 64;
+/// Variables kept, and what they may take together. A real UPS has a few hundred short ones.
+const MAX_VARS: usize = 512;
+const MAX_TOTAL: usize = 256 * 1024;
+
+/// Text of the server without control characters and without the invisible ones that disguise
+/// it. They are replaced, not removed: a removal could make a word of two pieces (`O<01>L`
+/// is not `OL`), and what a status says must not change.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            c if c.is_control() && c.is_whitespace() => ' ',
+            c if c.is_control() => '\u{FFFD}',
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}' => {
+                '\u{FFFD}'
+            }
+            c => c,
+        })
+        .collect()
+}
+
+/// `ups.status`, cleaned. The shutdown decision reads whole words of it, so it is never just
+/// cut: one that is too long keeps every word with a meaning, once, and "…" for the rest.
+fn clean_status(s: &str) -> String {
+    const WORDS: [&str; 19] = [
+        "OL", "OB", "LB", "HB", "RB", "FSD", "WAIT", "CAL", "CHRG", "DISCHRG", "BYPASS", "OFF", "OVER", "TRIM",
+        "BOOST", "ALARM", "TEST", "ECO", "COMMBAD",
+    ];
+    let s = clean(s);
+    if s.chars().count() <= MAX_VALUE {
+        return s;
+    }
+    let mut words: Vec<&str> = WORDS
+        .into_iter()
+        .filter(|w| s.split_whitespace().any(|x| x == *w))
+        .collect();
+    if s.split_whitespace().any(|w| !WORDS.contains(&w)) {
+        words.push("…");
+    }
+    words.join(" ")
+}
+
 /// Returns the server error code if the response is an `ERR <code>` line.
 pub fn error_code(response: &str) -> Option<String> {
     let first = response.lines().next()?.trim();
@@ -45,13 +91,17 @@ pub fn error_code(response: &str) -> Option<String> {
     if !rest.is_empty() && !rest.starts_with(' ') {
         return None;
     }
-    Some(rest.trim().split(' ').next().unwrap_or("UNKNOWN").to_string())
+    let code = clean(rest.trim().split(' ').next().unwrap_or("UNKNOWN"));
+    Some(code.chars().take(MAX_CODE).collect())
 }
 
 /// Parses a `LIST VAR <ups>` response. Only `VAR <ups_name> <key> "<value>"` lines for the
 /// requested UPS are accepted, so the parser works for any UPS name (not just `ups`).
+/// Texts are cleaned and limited (they go to every client in one frame); numbers and the
+/// status are read from what the server sent.
 pub fn parse_list_vars(response: &str, ups_name: &str) -> UpsData {
     let mut data = UpsData::default();
+    let mut total = 0;
 
     for line in response.lines() {
         let words = tokenize(line);
@@ -61,15 +111,25 @@ pub fn parse_list_vars(response: &str, ups_name: &str) -> UpsData {
         let key = words[2].as_str();
         let value = words[3].trim();
         let num = || value.parse::<f64>().ok().filter(|v| v.is_finite());
-        if data.all_vars.len() < 512 {
-            data.all_vars.insert(key.to_string(), value.to_string());
+        let status = (key == "ups.status").then(|| clean_status(value));
+        let text = || match &status {
+            Some(s) => s.clone(),
+            None => clean(value).chars().take(MAX_VALUE).collect(),
+        };
+        let plain = key.len() <= MAX_NAME && key.bytes().all(|b| b.is_ascii_graphic());
+        if plain && data.all_vars.len() < MAX_VARS {
+            let v = text();
+            if total + key.len() + v.len() <= MAX_TOTAL {
+                total += key.len() + v.len();
+                data.all_vars.insert(key.to_string(), v);
+            }
         }
 
         match key {
             "battery.charge" => data.battery_charge = num(),
             "battery.runtime" => data.battery_runtime = num(),
             "battery.voltage" => data.battery_voltage = num(),
-            "battery.type" => data.battery_type = Some(value.to_string()),
+            "battery.type" => data.battery_type = Some(text()),
             "input.voltage" => data.input_voltage = num(),
             "input.voltage.fault" => data.input_voltage_fault = num(),
             "input.frequency" => data.input_frequency = num(),
@@ -78,22 +138,24 @@ pub fn parse_list_vars(response: &str, ups_name: &str) -> UpsData {
             "output.frequency" => data.output_frequency = num(),
             "output.frequency.nominal" => data.output_frequency_nominal = num(),
             "ups.load" => data.ups_load = num(),
-            "ups.status" => data.status = value.to_string(),
+            "ups.status" => data.status = text(),
             "ups.realpower.nominal" => data.ups_realpower_nominal = num(),
-            "ups.mfr" => data.ups_mfr = Some(value.to_string()),
-            "ups.model" => data.ups_model = Some(value.to_string()),
-            "ups.serial" => data.ups_serial = Some(value.to_string()),
-            "ups.firmware" => data.ups_firmware = Some(value.to_string()),
-            "ups.type" => data.ups_type = Some(value.to_string()),
-            "ups.beeper.status" => data.ups_beeper_status = Some(value.to_string()),
-            "driver.name" => data.driver_name = Some(value.to_string()),
-            "driver.version" => data.driver_version = Some(value.to_string()),
+            "ups.mfr" => data.ups_mfr = Some(text()),
+            "ups.model" => data.ups_model = Some(text()),
+            "ups.serial" => data.ups_serial = Some(text()),
+            "ups.firmware" => data.ups_firmware = Some(text()),
+            "ups.type" => data.ups_type = Some(text()),
+            "ups.beeper.status" => data.ups_beeper_status = Some(text()),
+            "driver.name" => data.driver_name = Some(text()),
+            "driver.version" => data.driver_version = Some(text()),
             "ambient.temperature" => data.ambient_temp = num(),
             "output.current" => data.output_current = num(),
             "battery.current" => data.battery_current = num(),
             "ups.realpower" => data.ups_realpower = num(),
             _ => {
-                data.extended_vars.insert(key.to_string(), value.to_string());
+                if plain && data.extended_vars.len() < MAX_VARS {
+                    data.extended_vars.insert(key.to_string(), text());
+                }
             }
         }
     }
@@ -153,6 +215,73 @@ END LIST VAR qnapups\n";
         assert_eq!(d.ups_load, None);
     }
 
+    /// What a hostile server can send at most (4096 lines of 8 KB) stays small.
+    #[test]
+    fn variables_are_limited() {
+        let started = std::time::Instant::now();
+        for junk in ["\u{1}", "\u{7f}", "\u{202E}", "字", "a"] {
+            let value = junk.repeat(8000 / junk.len());
+            let mut text = String::from("BEGIN LIST VAR ups\nVAR ups ups.status \"OB LB\"\n");
+            for i in 0..4094 {
+                text.push_str(&format!("VAR ups a.{i:04} \"{value}\"\n"));
+            }
+            text.push_str(&format!("VAR ups ups.model \"{value}\"\n"));
+            let d = parse_list_vars(&text, "ups");
+            assert_eq!(d.status, "OB LB");
+            let total: usize = d.all_vars.iter().map(|(k, v)| k.len() + v.len()).sum();
+            assert!(total <= 256 * 1024, "{total}");
+            let strings = d.all_vars.values().chain(d.extended_vars.values()).chain(&d.ups_model);
+            for v in strings {
+                assert!(v.chars().count() <= 512, "{}", v.len());
+                assert!(!v.chars().any(|c| c.is_control() || c == '\u{202E}'), "{v:?}");
+            }
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    /// Limiting `ups.status` never adds or drops a flag: whole words, as the server sent them.
+    #[test]
+    fn a_cleaned_status_has_the_same_flags() {
+        let status = |s: &str| parse_list_vars(&format!("VAR u ups.status \"{s}\"\n"), "u").status;
+        let flags = ["OL", "OB", "LB", "FSD", "CAL", "RB", "WAIT", "OFF", "BYPASS"];
+        let has = |s: &str, f: &str| s.split_whitespace().any(|w| w == f);
+        let long = "X".repeat(3000);
+        let many = "OL ".repeat(2000);
+        for s in [
+            "OL CHRG",
+            "O\u{1}L",
+            "OL\u{1}",
+            "O\u{202E}B",
+            "OL\u{1b}[0m OB",
+            "OL\tOB",
+            "OB\u{85}LB",
+            "OL\u{b}FSD",
+            "WAIT",
+            "FSD WAIT",
+            "\u{1}",
+            &format!("{long} OB LB"),
+            &format!("OB {long} FSD"),
+            &format!("{many}OB"),
+            &many,
+            &long,
+        ] {
+            let got = status(s);
+            assert!(got.chars().count() <= 512 && !got.contains(char::is_control), "{got:?}");
+            for f in flags {
+                assert_eq!(
+                    has(s, f),
+                    has(&got, f),
+                    "{f} in {:?}",
+                    s.chars().take(40).collect::<String>()
+                );
+            }
+            // Whether anything else was said counts too (a status of WAIT alone says nothing).
+            let quiet = |s: &str| s.split_whitespace().all(|w| w == "FSD" || w == "WAIT");
+            assert_eq!(quiet(s), quiet(&got), "{got:?}");
+        }
+        assert_eq!(status("OL  CHRG"), "OL  CHRG", "an ordinary one is not touched");
+    }
+
     #[test]
     fn detects_errors() {
         assert_eq!(error_code("ERR UNKNOWN-UPS\n").as_deref(), Some("UNKNOWN-UPS"));
@@ -162,5 +291,11 @@ END LIST VAR qnapups\n";
         );
         assert_eq!(error_code("BEGIN LIST VAR ups\n"), None);
         assert_eq!(error_code("ERRX\n"), None);
+        // Shown in the UPS status, so limited like the values.
+        let long = error_code(&format!("ERR {}\n", "\u{1}".repeat(8000))).unwrap();
+        assert!(
+            long.chars().count() <= 64 && !long.contains(char::is_control),
+            "{long:?}"
+        );
     }
 }

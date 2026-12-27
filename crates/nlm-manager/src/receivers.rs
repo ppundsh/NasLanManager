@@ -4,7 +4,7 @@
 //! card's header is saved right away. Receiver changes are applied through UAC
 //! (`ConfigChange::Receivers`), retention directly.
 
-use crate::bridge::{ConfigChange, ReceiversView, Secrets, UiCommand, UiEvent};
+use crate::bridge::{Asked, ConfigChange, Origin, ReceiversView, Secrets, UiCommand, UiEvent};
 use crate::form::{
     begin_card, begin_dialog, bw, card_header, end_card, end_dialog, field_row, header_mid, row_label, seam,
     value_rows, El, Form, FormPage, Tone,
@@ -553,8 +553,9 @@ impl ReceiversPage {
         }
         self.busy = true;
         self.result = None;
-        self.commands
-            .push(UiCommand::ApplyConfig(Box::new(ConfigChange::Receivers {
+        self.commands.push(UiCommand::ApplyConfig(
+            Origin::Receivers,
+            Box::new(ConfigChange::Receivers {
                 smtp: d.smtp,
                 syslog: d.syslog,
                 snmp: d.snmp,
@@ -563,7 +564,8 @@ impl ReceiversPage {
                 senders: d.senders,
                 tls: d.tls,
                 secrets,
-            })));
+            }),
+        ));
     }
 
     pub fn apply(&mut self, ev: UiEvent) {
@@ -606,7 +608,7 @@ impl ReceiversPage {
                     v.ntp_status = st;
                 }
             }
-            UiEvent::NetworkApplied(r) if self.busy => {
+            UiEvent::NetworkApplied(o, r) if o == Origin::Receivers && self.busy => {
                 self.busy = false;
                 if r.is_ok() {
                     self.editing = None;
@@ -619,11 +621,9 @@ impl ReceiversPage {
                 self.cert_result = Some(r);
                 self.commands.push(UiCommand::LoadReceivers);
             }
-            UiEvent::Error(e) => {
-                self.busy = false;
-                self.cert_busy = false;
-                self.error = Some(e);
-            }
+            // Reads and retention requests fail through this; a save and a new certificate
+            // have answers of their own on every path, so no error ends their wait.
+            UiEvent::Error(Asked::Receivers | Asked::Retention, e) => self.error = Some(e),
             _ => {}
         }
     }
@@ -2178,7 +2178,7 @@ impl FormPage for ReceiversPage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nlm_core::smtp::{SmtpStatus, SyslogStatus};
     use nlm_fluent::frame::{ApproxMeasure, Frame};
@@ -2246,7 +2246,7 @@ mod tests {
         p.result = None;
         p.click(RHit::Save);
         match p.commands.last().cloned() {
-            Some(UiCommand::ApplyConfig(c)) => match *c {
+            Some(UiCommand::ApplyConfig(_, c)) => match *c {
                 ConfigChange::Receivers { smtp, secrets, .. } => {
                     assert!(smtp.require_auth && smtp.port == 465 && smtp.username == "nas");
                     assert_eq!(secrets.smtp, Some(Some("secret".into())));
@@ -2255,7 +2255,7 @@ mod tests {
             },
             c => panic!("{c:?}"),
         }
-        p.apply(UiEvent::NetworkApplied(Ok(vec![])));
+        p.apply(UiEvent::NetworkApplied(Origin::Receivers, Ok(vec![])));
         assert!(p.editing.is_none());
         // SNMP: one version at a time; switching shows the other version's boxes.
         p.area = Area::Snmp;
@@ -2269,7 +2269,7 @@ mod tests {
         p.form.refresh(RField::V3User, "nasuser");
         p.click(RHit::Save);
         match p.commands.last().cloned() {
-            Some(UiCommand::ApplyConfig(c)) => match *c {
+            Some(UiCommand::ApplyConfig(_, c)) => match *c {
                 ConfigChange::Receivers { snmp, .. } => {
                     assert!(!snmp.accept_community && snmp.v3.user == "nasuser");
                 }
@@ -2277,13 +2277,13 @@ mod tests {
             },
             c => panic!("{c:?}"),
         }
-        p.apply(UiEvent::NetworkApplied(Ok(vec![])));
+        p.apply(UiEvent::NetworkApplied(Origin::Receivers, Ok(vec![])));
         p.click(RHit::Edit(Dlg::Snmp));
         p.click(RHit::SnmpVersion(false));
         p.form.refresh(RField::Community, "public");
         p.click(RHit::Save);
         match p.commands.last().cloned() {
-            Some(UiCommand::ApplyConfig(c)) => match *c {
+            Some(UiCommand::ApplyConfig(_, c)) => match *c {
                 ConfigChange::Receivers { snmp, .. } => {
                     assert!(snmp.accept_community && snmp.v3.user.is_empty());
                 }
@@ -2291,11 +2291,11 @@ mod tests {
             },
             c => panic!("{c:?}"),
         }
-        p.apply(UiEvent::NetworkApplied(Ok(vec![])));
+        p.apply(UiEvent::NetworkApplied(Origin::Receivers, Ok(vec![])));
         // Header switch: saved right away.
         p.click(RHit::On(Area::Syslog));
-        assert!(matches!(p.commands.last(), Some(UiCommand::ApplyConfig(_))));
-        p.apply(UiEvent::NetworkApplied(Ok(vec![])));
+        assert!(matches!(p.commands.last(), Some(UiCommand::ApplyConfig(..))));
+        p.apply(UiEvent::NetworkApplied(Origin::Receivers, Ok(vec![])));
         // Retention: switch and edit.
         p.area = Area::Retention;
         p.click(RHit::RetOn(0));
@@ -2362,13 +2362,13 @@ mod tests {
         assert!(p.summaries().iter().any(|(a, _)| *a == Area::Ntp));
         p.click(RHit::On(Area::Ntp));
         match p.commands.last().cloned() {
-            Some(UiCommand::ApplyConfig(c)) => match *c {
+            Some(UiCommand::ApplyConfig(_, c)) => match *c {
                 ConfigChange::Receivers { ntp, .. } => assert!(ntp.enabled && ntp.port == 123),
                 other => panic!("{other:?}"),
             },
             c => panic!("{c:?}"),
         }
-        p.apply(UiEvent::NetworkApplied(Ok(vec![])));
+        p.apply(UiEvent::NetworkApplied(Origin::Receivers, Ok(vec![])));
         p.apply(UiEvent::NtpStatus(SyslogStatus::default()));
         p.click(RHit::Edit(Dlg::Ntp));
         assert_eq!(p.order(), vec![RField::NtpPort]);
@@ -2380,11 +2380,113 @@ mod tests {
         p.form.refresh(RField::NtpPort, "1123");
         p.click(RHit::Save);
         match p.commands.last().cloned() {
-            Some(UiCommand::ApplyConfig(c)) => match *c {
+            Some(UiCommand::ApplyConfig(_, c)) => match *c {
                 ConfigChange::Receivers { ntp, .. } => assert_eq!(ntp.port, 1123),
                 other => panic!("{other:?}"),
             },
             c => panic!("{c:?}"),
+        }
+    }
+
+    /// The settings read and a save under way.
+    /// Whether `p` is waiting for the answer to a save (for the control center's tests).
+    pub(crate) fn is_saving(p: &ReceiversPage) -> bool {
+        p.busy
+    }
+
+    pub(crate) fn saving() -> ReceiversPage {
+        let mut p = ReceiversPage::new(Lang::Zh);
+        p.connected = true;
+        p.apply(UiEvent::Receivers(Box::new(view())));
+        p.apply(UiEvent::Retention(RetentionPolicy::default()));
+        p.click(RHit::On(Area::Syslog));
+        assert!(p.busy);
+        p
+    }
+
+    /// S10: another page's answer to its save is not this page's.
+    #[test]
+    fn another_pages_answer_is_not_this_pages() {
+        let mut p = saving();
+        for other in Origin::ALL.into_iter().filter(|o| *o != Origin::Receivers) {
+            p.apply(UiEvent::NetworkApplied(other, Err("another page".into())));
+        }
+        assert!(p.busy && p.result.is_none());
+        p.apply(UiEvent::NetworkApplied(Origin::Receivers, Err("已取消".into())));
+        assert!(!p.busy);
+        assert_eq!(p.result, Some(Err("已取消".into())));
+    }
+
+    fn texts(p: &ReceiversPage) -> Vec<String> {
+        let m = ApproxMeasure { dpi: 96 };
+        p.build(Rect::new(195, 0, 945, 700), 96, &m)
+            .0
+            .into_iter()
+            .filter_map(|e| match e {
+                El::Text(_, t, ..) | El::Para(_, t, ..) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// I5: every save ends with its own answer, so an error arriving meanwhile is not it,
+    /// whichever request failed: the page goes on saving and then shows what its save
+    /// answered.
+    #[test]
+    fn an_error_is_not_the_answer_to_a_save() {
+        let mut p = saving();
+        p.area = Area::Syslog;
+        for kind in Asked::ALL {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert!(p.busy && p.result.is_none());
+        let t = texts(&p);
+        assert!(
+            t.iter().any(|x| x.starts_with("儲存中…")) && !t.iter().any(|x| x.contains("pipe")),
+            "{t:?}"
+        );
+        p.error = None;
+        p.apply(UiEvent::NetworkApplied(Origin::Receivers, Err("已取消".into())));
+        assert!(!p.busy);
+        assert!(texts(&p).iter().any(|x| x == "已取消"));
+    }
+
+    /// A new certificate is answered by its own event, a failure included: an error of
+    /// another request does not end the wait, the answer does and its reason is shown.
+    #[test]
+    fn a_new_certificate_ends_with_its_own_answer() {
+        let mut p = ReceiversPage::new(Lang::Zh);
+        p.connected = true;
+        p.apply(UiEvent::Receivers(Box::new(view())));
+        p.apply(UiEvent::Retention(RetentionPolicy::default()));
+        p.area = Area::Smtp;
+        p.click(RHit::RenewCert);
+        assert_eq!(p.commands.last(), Some(&UiCommand::RenewCertificate));
+        for kind in Asked::ALL {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert!(p.cert_busy && p.cert_result.is_none());
+        assert!(texts(&p).iter().any(|x| x == "產生中…"));
+        p.apply(UiEvent::CertificateRenewed(Err("已取消".into())));
+        assert!(!p.cert_busy);
+        assert!(texts(&p).iter().any(|x| x == "已取消"));
+    }
+
+    /// Reads and retention requests have no answer but an error when they fail: the page
+    /// shows those, and no error of a request it did not send.
+    #[test]
+    fn only_its_own_errors_are_shown() {
+        let mut p = ReceiversPage::new(Lang::Zh);
+        p.connected = true;
+        p.apply(UiEvent::Receivers(Box::new(view())));
+        p.apply(UiEvent::Retention(RetentionPolicy::default()));
+        p.area = Area::Syslog;
+        for kind in Asked::ALL {
+            let own = matches!(kind, Asked::Receivers | Asked::Retention);
+            p.error = None;
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+            assert_eq!(p.error.is_some(), own, "{kind:?}");
+            assert_eq!(texts(&p).iter().any(|x| x == "pipe"), own, "{kind:?}");
         }
     }
 }

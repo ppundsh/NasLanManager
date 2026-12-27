@@ -1207,14 +1207,15 @@ mod tests {
             // "user:0123456789abcdef" and ":0123456789abcdef"
             "Authorization: Basic dXNlcjowMTIzNDU2Nzg5YWJjZGVm\r\n",
             "Authorization: Basic OjAxMjM0NTY3ODlhYmNkZWY=\r\n",
-            "X-Gotify-Key: 0123456789abcdef\r\n",
+            "X-Gotify-Key: 0123456789abcdef\r\n", // gitleaks:allow (made-up test token)
         ];
         for h in ok {
             assert!(token_ok(&post("/t", h, "x"), t), "{h}");
         }
-        assert!(token_ok(&post("/t?token=0123456789abcdef", "", "x"), t));
+        assert!(token_ok(&post("/t?token=0123456789abcdef", "", "x"), t)); // gitleaks:allow (made-up test token)
+
         // ntfy ?auth= (base64 of "Bearer 0123456789abcdef").
-        assert!(token_ok(&post("/t?auth=QmVhcmVyIDAxMjM0NTY3ODlhYmNkZWY", "", "x"), t));
+        assert!(token_ok(&post("/t?auth=QmVhcmVyIDAxMjM0NTY3ODlhYmNkZWY", "", "x"), t)); // gitleaks:allow (base64 of the made-up test token)
         assert!(!token_ok(
             &post("/t", "Authorization: Bearer 0123456789abcdeX\r\n", "x"),
             t
@@ -1368,11 +1369,11 @@ mod tests {
             denied.starts_with("HTTP/1.1 401") && denied.contains("WWW-Authenticate"),
             "{denied}"
         );
-        let health = send("GET /health HTTP/1.1\r\nX-Gotify-Key: 0123456789abcdef\r\n\r\n".into()).await;
+        let health = send("GET /health HTTP/1.1\r\nX-Gotify-Key: 0123456789abcdef\r\n\r\n".into()).await; // gitleaks:allow (made-up test token)
         assert!(health.starts_with("HTTP/1.1 200"));
         // Expect: 100-continue (Windows PowerShell / .NET send it).
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
-        c.write_all(b"POST /webhook HTTP/1.1\r\nX-Gotify-Key: 0123456789abcdef\r\nExpect: 100-continue\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\n")
+        c.write_all(b"POST /webhook HTTP/1.1\r\nX-Gotify-Key: 0123456789abcdef\r\nExpect: 100-continue\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\n") // gitleaks:allow (made-up test token)
             .await
             .unwrap();
         let mut interim = [0u8; 25];
@@ -1388,7 +1389,7 @@ mod tests {
         for _ in 0..5 {
             send("POST /nas HTTP/1.1\r\nAuthorization: Bearer nope\r\nContent-Length: 1\r\n\r\nx".into()).await;
         }
-        let locked = send("GET /health HTTP/1.1\r\nX-Gotify-Key: 0123456789abcdef\r\n\r\n".into()).await;
+        let locked = send("GET /health HTTP/1.1\r\nX-Gotify-Key: 0123456789abcdef\r\n\r\n".into()).await; // gitleaks:allow (made-up test token)
         assert_eq!(locked, "", "locked out");
         task.abort();
         drop(app);

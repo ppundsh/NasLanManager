@@ -3,7 +3,7 @@
 //! opens a dialog working on a copy of the saved configuration; "save" applies it through
 //! UAC ([`ConfigChange::Network`]) after [`NetworkConfig::issues`] and the adapter checks.
 
-use crate::bridge::{ConfigChange, NetView, UiCommand, UiEvent};
+use crate::bridge::{Asked, ConfigChange, NetView, Origin, UiCommand, UiEvent};
 use crate::form::{
     begin_card, begin_dialog, bw, card_header, end_card, end_dialog, field_row, header_mid, row_label, seam,
     value_rows, El, Form, FormPage, Tone,
@@ -342,8 +342,7 @@ impl NetworkPage {
                 self.view = Some(*v);
                 self.error = None;
             }
-            UiEvent::NetworkApplied(_) if !self.busy => {}
-            UiEvent::NetworkApplied(r) => {
+            UiEvent::NetworkApplied(o, r) if o == Origin::Network && self.busy => {
                 self.busy = false;
                 if r.is_ok() {
                     self.editing = None;
@@ -356,10 +355,9 @@ impl NetworkPage {
                     v.dhcp = st;
                 }
             }
-            UiEvent::Error(e) if self.busy || self.view.is_none() => {
-                self.busy = false;
-                self.error = Some(e);
-            }
+            // Only the first read waits for this (a save has its own answer on every path),
+            // and only an error of that read is this page's.
+            UiEvent::Error(Asked::Network, e) if self.view.is_none() => self.error = Some(e),
             _ => {}
         }
     }
@@ -1041,8 +1039,10 @@ impl FormPage for NetworkPage {
                 Ok(d) if !self.busy => {
                     self.busy = true;
                     self.result = None;
-                    self.commands
-                        .push(UiCommand::ApplyConfig(Box::new(ConfigChange::Network(d.network))));
+                    self.commands.push(UiCommand::ApplyConfig(
+                        Origin::Network,
+                        Box::new(ConfigChange::Network(d.network)),
+                    ));
                 }
                 Ok(_) => {}
                 Err(e) => self.result = Some(Err(e)),
@@ -1079,7 +1079,7 @@ impl FormPage for NetworkPage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nlm_core::net::{IcsRole, NetworkReport};
     use nlm_core::netplan::Journal;
@@ -1163,9 +1163,9 @@ mod tests {
         p.click(NetHit::Save);
         assert!(matches!(
             p.commands.last(),
-            Some(UiCommand::ApplyConfig(c)) if matches!(&**c, ConfigChange::Network(n) if n.mode == NetworkMode::ManagedWithNat)
+            Some(UiCommand::ApplyConfig(_, c)) if matches!(&**c, ConfigChange::Network(n) if n.mode == NetworkMode::ManagedWithNat)
         ));
-        p.apply(UiEvent::NetworkApplied(Ok(vec!["+ x".into()])));
+        p.apply(UiEvent::NetworkApplied(Origin::Network, Ok(vec!["+ x".into()])));
         assert!(p.editing.is_none());
         assert_eq!(p.commands.last(), Some(&UiCommand::LoadNetwork));
         // DHCP dialog: a bad lease is refused.
@@ -1194,5 +1194,89 @@ mod tests {
         p.click(NetHit::Mode(NetworkMode::ManagedOnly));
         p.click(NetHit::Adapter(8));
         assert!(p.compose().is_err());
+    }
+
+    /// The settings read and a save under way.
+    /// Whether `p` is waiting for the answer to a save (for the control center's tests).
+    pub(crate) fn is_saving(p: &NetworkPage) -> bool {
+        p.busy
+    }
+
+    pub(crate) fn saving() -> NetworkPage {
+        let mut p = NetworkPage::new(Lang::Zh);
+        p.connected = true;
+        p.apply(UiEvent::Network(Box::new(view())));
+        p.click(NetHit::Edit(NetDlg::Mode));
+        p.click(NetHit::Mode(NetworkMode::ManagedWithNat));
+        p.click(NetHit::Adapter(22));
+        p.click(NetHit::Save);
+        assert!(p.busy);
+        p
+    }
+
+    /// S10: another page's answer to its save is not this page's.
+    #[test]
+    fn another_pages_answer_is_not_this_pages() {
+        let mut p = saving();
+        for other in Origin::ALL.into_iter().filter(|o| *o != Origin::Network) {
+            p.apply(UiEvent::NetworkApplied(other, Err("another page".into())));
+        }
+        assert!(p.busy && p.result.is_none());
+        p.apply(UiEvent::NetworkApplied(Origin::Network, Err("已取消".into())));
+        assert!(!p.busy);
+        assert_eq!(p.result, Some(Err("已取消".into())));
+    }
+
+    fn texts(p: &NetworkPage, dialog: bool) -> Vec<String> {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 700);
+        let els = if dialog {
+            p.modal(panel, 96, &m).unwrap()
+        } else {
+            p.build(panel, 96, &m).0
+        };
+        els.into_iter()
+            .filter_map(|e| match e {
+                El::Text(_, t, ..) | El::Para(_, t, ..) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// I5: every save ends with its own answer, so an error arriving meanwhile is another
+    /// request's (or a refresh's, which is not the save): the page goes on applying and then
+    /// shows what its save answered.
+    #[test]
+    fn an_error_is_not_the_answer_to_a_save() {
+        let mut p = saving();
+        for kind in Asked::ALL {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert!(p.busy && p.result.is_none() && p.error.is_none());
+        let t = texts(&p, true);
+        assert!(
+            t.iter().any(|x| x == "套用中…") && !t.iter().any(|x| x.contains("pipe")),
+            "{t:?}"
+        );
+        p.apply(UiEvent::NetworkApplied(Origin::Network, Err("已取消".into())));
+        assert!(!p.busy);
+        assert!(texts(&p, true).iter().any(|x| x == "已取消"));
+    }
+
+    /// The first read has no answer but an error when it fails: the page's own kind ends
+    /// "loading" with the reason; an error of another request leaves it loading.
+    #[test]
+    fn a_failed_first_read_is_said_and_only_its_own() {
+        let mut p = NetworkPage::new(Lang::Zh);
+        p.connected = true;
+        p.load();
+        for kind in Asked::ALL.into_iter().filter(|k| *k != Asked::Network) {
+            p.apply(UiEvent::Error(kind, "another request".into()));
+        }
+        assert_eq!(texts(&p, false), ["載入中…"]);
+        p.apply(UiEvent::Error(Asked::Network, "pipe".into()));
+        assert_eq!(texts(&p, false), ["pipe"]);
+        p.apply(UiEvent::Network(Box::new(view())));
+        assert!(!texts(&p, false).iter().any(|x| x == "pipe"));
     }
 }

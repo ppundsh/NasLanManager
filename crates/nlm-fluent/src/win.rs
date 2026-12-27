@@ -81,6 +81,8 @@ pub struct PaintCx<'a> {
     pub backdrop: bool,
     pub measure: &'a dyn Measure,
     pub now: Instant,
+    /// Windows' animation effects are on (Settings › Accessibility › Visual effects).
+    pub animations: bool,
 }
 
 /// Context for input events (coordinates are in the UI area).
@@ -108,6 +110,13 @@ pub trait App {
         false
     }
     fn mouse_leave(&mut self) -> bool {
+        false
+    }
+    /// The pointer was taken away while a button was held (another window or the system
+    /// has the mouse now): no release will come for that press, so end it and any drag
+    /// without acting. Not called for an ordinary release. May come with nothing held.
+    /// Returns whether to repaint.
+    fn capture_lost(&mut self) -> bool {
         false
     }
     /// Right button released (window coordinates below the title bar).
@@ -147,6 +156,15 @@ pub trait App {
         false
     }
     fn closed(&mut self) {}
+    /// A window opened with [`open_alert`]: the client size it wants, in physical pixels.
+    /// The window follows it when it changes.
+    fn size(&self, _dpi: u32, _measure: &dyn Measure) -> Option<(i32, i32)> {
+        None
+    }
+    /// A window opened with [`open_alert`]: pressing at (x, y) moves the window.
+    fn drag_region(&self, _x: i32, _y: i32, _cx: &EventCx) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -445,6 +463,224 @@ struct State {
     surrogate: Option<u16>,
     /// The back buffer, kept between paints and made again only when the size changes.
     surface: Option<Surface>,
+    /// Windows' animation effects are on.
+    animations: bool,
+    /// An alert window being moved with the pointer.
+    drag: Option<Drag>,
+}
+
+/// A window move in progress: where the pointer and the window were when it began (screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Drag {
+    cursor: (i32, i32),
+    window: (i32, i32),
+}
+
+impl Drag {
+    /// The window's position with the pointer at `cursor`, kept inside `area` (the work area
+    /// of the monitor under the pointer); `size` is the window's.
+    fn position(&self, cursor: (i32, i32), size: (i32, i32), area: Rect) -> (i32, i32) {
+        let x = self.window.0 + cursor.0 - self.cursor.0;
+        let y = self.window.1 + cursor.1 - self.cursor.1;
+        kept_inside((x, y), size, area)
+    }
+}
+
+/// `pos` (the top-left corner of a window of `size`) moved as little as needed to have the
+/// window inside `area`; a window larger than `area` keeps its top-left corner in it.
+fn kept_inside(pos: (i32, i32), size: (i32, i32), area: Rect) -> (i32, i32) {
+    (
+        pos.0.min(area.right() - size.0).max(area.x),
+        pos.1.min(area.bottom() - size.1).max(area.y),
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Alert windows: no caption, always on top, never activated ([`open_alert`]). They share the
+// window class, the state map and the painting with the main window; what differs is here.
+// ---------------------------------------------------------------------------------------------
+
+const MA_NOACTIVATE: isize = 3;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+/// DWMWA_WINDOW_CORNER_PREFERENCE and DWMWCP_ROUND (Windows 11).
+const DWMWA_CORNER_PREFERENCE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(33);
+const DWMWCP_ROUND: i32 = 2;
+
+/// Style and extended style of an alert window: a bare popup (no caption, system menu or
+/// close box), on top of everything, never activated, not on the taskbar or in Alt+Tab.
+fn alert_styles() -> (
+    windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+    windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
+) {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP};
+    (WS_POPUP, WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+}
+
+/// Whether `hwnd` is an alert window: the main window always has a caption style.
+fn is_bare(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_CAPTION};
+    // SAFETY: plain query; an unknown handle answers 0 (no caption), and such a window has
+    // no state, so nothing is done for it.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    style & WS_CAPTION.0 != WS_CAPTION.0
+}
+
+/// Messages an alert window always answers the same way: a click never activates it,
+/// closing it (Alt+F4, the system menu) does nothing, and all of it is client area.
+fn bare_reply(msg: u32, wp: usize) -> Option<isize> {
+    match msg {
+        WM_MOUSEACTIVATE => Some(MA_NOACTIVATE),
+        WM_CLOSE => Some(0),
+        WM_SYSCOMMAND if wp & 0xFFF0 == SC_CLOSE => Some(0),
+        WM_NCHITTEST => Some(HTCLIENT as isize),
+        _ => None,
+    }
+}
+
+/// Top-left corner that puts a `w` × `h` window in the middle of `area`.
+fn centered(area: Rect, w: i32, h: i32) -> (i32, i32) {
+    (area.x + ((area.w - w) / 2).max(0), area.y + ((area.h - h) / 2).max(0))
+}
+
+fn animations_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut on = windows::core::BOOL(1);
+    // SAFETY: the out pointer is a BOOL, as this query wants.
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut windows::core::BOOL as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    on.as_bool()
+}
+
+/// The work area of the monitor nearest to `pt` (screen coordinates).
+unsafe fn work_area_at(pt: POINT) -> Option<Rect> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+        return None;
+    }
+    let r = mi.rcWork;
+    Some(Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top))
+}
+
+/// Gives an alert window the size its app wants (after its content or the DPI changed).
+/// Not inside `with_state`: resizing sends messages back to the window.
+unsafe fn fit_bare(hwnd: HWND) {
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let want = with_state(hwnd, |st| {
+        st.measure.dpi = dpi;
+        st.app.size(dpi, &st.measure)
+    })
+    .flatten();
+    let Some((w, h)) = want else { return };
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    if (rc.right - rc.left, rc.bottom - rc.top) == (w, h) {
+        return;
+    }
+    // Grown at the edge of the screen: back onto the work area of its monitor. When the
+    // position or the work area cannot be read, only the size changes.
+    let mut wr = RECT::default();
+    let at = if GetWindowRect(hwnd, &mut wr).is_ok() {
+        let middle = POINT {
+            x: wr.left + (wr.right - wr.left) / 2,
+            y: wr.top + (wr.bottom - wr.top) / 2,
+        };
+        work_area_at(middle).map(|area| kept_inside((wr.left, wr.top), (w, h), area))
+    } else {
+        None
+    };
+    let _ = match at {
+        Some((x, y)) => SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE),
+        None => SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
+    };
+}
+
+/// What an alert window handles differently; `None`: as the main window does.
+unsafe fn bare_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    if let Some(r) = bare_reply(msg, wp.0) {
+        return Some(LRESULT(r));
+    }
+    match msg {
+        // No custom frame and no minimum size.
+        WM_NCCALCSIZE | WM_GETMINMAXINFO => Some(DefWindowProcW(hwnd, msg, wp, lp)),
+        WM_DPICHANGED => {
+            with_state(hwnd, |st| st.fonts.clear());
+            fit_bare(hwnd);
+            repaint(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lp);
+            let (w, h, _) = ui_size(hwnd);
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let drags = with_state(hwnd, |st| {
+                st.measure.dpi = dpi;
+                let cx = EventCx {
+                    dpi,
+                    shift: false,
+                    w,
+                    h,
+                    measure: &st.measure,
+                    now: Instant::now(),
+                };
+                st.app.drag_region(x, y, &cx)
+            });
+            if drags != Some(true) {
+                return None;
+            }
+            // Without both positions there is nothing to drag from.
+            let (mut cur, mut wr) = (POINT::default(), RECT::default());
+            if GetCursorPos(&mut cur).is_err() || GetWindowRect(hwnd, &mut wr).is_err() {
+                return Some(LRESULT(0));
+            }
+            with_state(hwnd, |st| {
+                st.drag = Some(Drag {
+                    cursor: (cur.x, cur.y),
+                    window: (wr.left, wr.top),
+                })
+            });
+            SetCapture(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_MOUSEMOVE | WM_LBUTTONUP => {
+            let up = msg == WM_LBUTTONUP;
+            let drag = with_state(hwnd, |st| if up { st.drag.take() } else { st.drag }).flatten()?;
+            // A position that cannot be read moves nothing (zeros would throw the window
+            // into the corner of the screen).
+            let (mut cur, mut wr) = (POINT::default(), RECT::default());
+            let known = GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok();
+            if let Some(area) = work_area_at(cur).filter(|_| known) {
+                let (x, y) = drag.position((cur.x, cur.y), (wr.right - wr.left, wr.bottom - wr.top), area);
+                // Outside `with_state`: moving sends messages back to this window.
+                let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if up {
+                // Outside `with_state` (the drag is already taken out of the state): the
+                // WM_CAPTURECHANGED this sends finds no drag and no held button.
+                let _ = ReleaseCapture();
+            }
+            Some(LRESULT(0))
+        }
+        WM_CAPTURECHANGED => {
+            // The move ends here; the held button as in the main window (`window_message`).
+            with_state(hwnd, |st| st.drag = None);
+            None
+        }
+        _ => None,
+    }
 }
 
 /// A memory DC with a 32-bit top-down DIB selected into it.
@@ -577,6 +813,10 @@ unsafe fn resize_frame_h(hwnd: HWND) -> i32 {
 /// Height of the custom title bar strip (at least the system caption, so DWM's caption
 /// buttons fit).
 unsafe fn titlebar_h(hwnd: HWND) -> i32 {
+    // An alert window has no title bar: all of it belongs to the app.
+    if is_bare(hwnd) {
+        return 0;
+    }
     let dpi = GetDpiForWindow(hwnd).max(96);
     (GetSystemMetricsForDpi(SM_CYCAPTION, dpi) + resize_frame_h(hwnd)).max(scale(m::TITLEBAR_H, dpi))
 }
@@ -784,6 +1024,7 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
             backdrop: st.backdrop,
             measure: &st.measure,
             now: Instant::now(),
+            animations: st.animations,
         };
         let mut frame = st.app.paint(&cx);
         frame.translate(0, tb);
@@ -796,7 +1037,9 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
             single_line: true,
             alpha: 1.0,
         };
-        frame.ops.insert(0, Op::Text(title));
+        if tb > 0 {
+            frame.ops.insert(0, Op::Text(title));
+        }
 
         let mut clip: Option<Rect> = None;
         let mut gdi_pending = false;
@@ -857,11 +1100,27 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if is_bare(hwnd) {
+        if let Some(r) = bare_message(hwnd, msg, wp, lp) {
+            return r;
+        }
+        let r = window_message(hwnd, msg, wp, lp);
+        // New data or a click may change what the window shows, and with it its height. So
+        // may the passing of time, which the app only sees when it paints.
+        if matches!(msg, WM_APP_WAKE | WM_LBUTTONUP | WM_PAINT) {
+            fit_bare(hwnd);
+        }
+        return r;
+    }
     // DWM draws and hit-tests the caption buttons over the extended frame.
     let mut dwm = LRESULT(0);
     if DwmDefWindowProc(hwnd, msg, wp, lp, &mut dwm).as_bool() {
         return dwm;
     }
+    window_message(hwnd, msg, wp, lp)
+}
+
+unsafe fn window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_NCCALCSIZE if wp.0 != 0 => {
             // Keep the side / bottom resize borders but let the client area start at the top.
@@ -967,10 +1226,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
             // DWM calls may send messages back to this window: keep them outside `with_state`.
             let theme = system_theme();
-            let backdrop = apply_backdrop(hwnd, theme.dark);
+            let backdrop = if is_bare(hwnd) {
+                // An alert window is opaque: only its frame follows light and dark.
+                let d: i32 = theme.dark as i32;
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d as *const i32 as _, 4);
+                false
+            } else {
+                apply_backdrop(hwnd, theme.dark)
+            };
+            let animations = animations_enabled();
             with_state(hwnd, |st| {
                 st.theme = theme;
                 st.backdrop = backdrop;
+                st.animations = animations;
             });
             repaint(hwnd);
             LRESULT(0)
@@ -1003,10 +1271,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     WM_MOUSEMOVE => st.app.mouse_move(x, y, &cx),
                     WM_LBUTTONDOWN => {
                         // Drags (scrollbars, text selection) keep the pointer outside the window.
+                        // Keep this call inside the `with_state` borrow, like the release
+                        // below: taking the capture from another window of this thread
+                        // sends that window WM_CAPTURECHANGED at once.
                         SetCapture(hwnd);
                         st.app.mouse_down(x, y, &cx)
                     }
                     _ => {
+                        // Do NOT move this call out of the `with_state` borrow or after
+                        // `mouse_up`. `ReleaseCapture` sends WM_CAPTURECHANGED to this
+                        // window before it returns. That message is answered with
+                        // `App::capture_lost`, which lets go of the held button (below).
+                        // Here the state is still borrowed, so that handler's `with_state`
+                        // fails and does nothing, and `mouse_up` below still finds the
+                        // press it belongs to. Outside the borrow the press would be
+                        // dropped first and no button of any window would ever act.
                         let _ = ReleaseCapture();
                         st.app.mouse_up(x, y, &cx)
                     }
@@ -1016,6 +1295,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             })
             .unwrap_or(false);
             if dirty {
+                repaint(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Our own `SetCapture` and `ReleaseCapture` for a button are called inside
+            // `with_state` (above): this borrow then fails and the press is kept for
+            // `mouse_up`. Any other loss of the capture ends the press and the drags.
+            if with_state(hwnd, |st| st.app.capture_lost()) == Some(true) {
                 repaint(hwnd);
             }
             LRESULT(0)
@@ -1263,26 +1551,131 @@ fn set_clipboard_text(hwnd: HWND, text: &str) {
     }
 }
 
+/// Registers the window class (once) and returns its name.
+unsafe fn register_class(hinst: windows::Win32::Foundation::HINSTANCE) -> PCWSTR {
+    let class = w!("NasLanManagerFluentWindow");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wndproc),
+        hInstance: hinst,
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        hIcon: app_icon(false),
+        hIconSm: app_icon(true),
+        lpszClassName: class,
+        ..Default::default()
+    };
+    // Fails harmlessly when the class already exists.
+    RegisterClassExW(&wc);
+    class
+}
+
+/// Keeps the state of the new window `hwnd`.
+unsafe fn add_state(hwnd: HWND, app: Box<dyn App>, theme: Theme, backdrop: bool, dpi: u32) {
+    let screen = GetDC(None);
+    let mdc = CreateCompatibleDC(Some(screen));
+    ReleaseDC(None, screen);
+    let state = State {
+        app,
+        theme,
+        backdrop,
+        fonts: Fonts::default(),
+        measure: GdiMeasure {
+            dc: mdc,
+            fonts: RefCell::new(Fonts::default()),
+            dpi,
+        },
+        htheme: OpenThemeData(Some(hwnd), w!("WINDOW")),
+        tracking: false,
+        timer: false,
+        pacer: None,
+        surrogate: None,
+        surface: None,
+        animations: animations_enabled(),
+        drag: None,
+    };
+    STATES.with(|s| {
+        if let Ok(mut m) = s.try_borrow_mut() {
+            m.insert(key(hwnd), state);
+        }
+    });
+}
+
+/// Opens an alert window for `app`: no title bar or close box, always on top, in the middle
+/// of the primary monitor's work area, sized by [`App::size`]. Showing it and clicking in it
+/// never take the keyboard focus from the window in use; it is not on the taskbar; Alt+F4
+/// does not close it: only [`close`] does. It can live next to the main window: every window
+/// has its own state, and its frame pacer ends with it. Returns its handle as an integer.
+pub fn open_alert(app: Box<dyn App>) -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, HWND_TOPMOST, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    // SAFETY: standard window creation on the UI thread.
+    unsafe {
+        let hinst = GetModuleHandleW(None).ok()?;
+        let class = register_class(hinst.into());
+        let mut work = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut RECT as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        let (style, ex) = alert_styles();
+        let title = HSTRING::from(app.title());
+        // Created on the primary monitor, so its DPI is that monitor's.
+        let hwnd = CreateWindowExW(
+            ex,
+            class,
+            &title,
+            style,
+            work.left,
+            work.top,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .ok()?;
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let theme = system_theme();
+        let dark: i32 = theme.dark as i32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const i32 as _, 4);
+        // Rounded like every Windows 11 window (DWM also draws the border and the shadow).
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CORNER_PREFERENCE, &DWMWCP_ROUND as *const i32 as _, 4);
+        add_state(hwnd, app, theme, false, dpi);
+        // Without its state (the map was in use: opened from inside another window's
+        // handler) the window would stay empty: give up, the caller tries again.
+        let Some(size) = with_state(hwnd, |st| st.app.size(dpi, &st.measure)) else {
+            let _ = DestroyWindow(hwnd);
+            return None;
+        };
+        let (w, h) = size.unwrap_or((scale(420, dpi), scale(280, dpi)));
+        let area = Rect::new(work.left, work.top, work.right - work.left, work.bottom - work.top);
+        let (x, y) = centered(area, w, h);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        Some(key(hwnd))
+    }
+}
+
+/// Destroys a window (UI thread; not from inside one of its [`App`] handlers).
+pub fn close(hwnd: isize) {
+    // SAFETY: plain call; a handle that is gone just fails.
+    unsafe {
+        let _ = DestroyWindow(HWND(hwnd as *mut core::ffi::c_void));
+    }
+}
+
 /// Opens a window for `app`. Returns its handle as an integer (usable from other threads with
 /// [`wake`] / [`focus`]).
 pub fn open(app: Box<dyn App>) -> Option<isize> {
     // SAFETY: standard window creation on the UI thread.
     unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
-        let class = w!("NasLanManagerFluentWindow");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinst.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: app_icon(false),
-            hIconSm: app_icon(true),
-            lpszClassName: class,
-            ..Default::default()
-        };
-        // Fails harmlessly when the class already exists.
-        RegisterClassExW(&wc);
+        let class = register_class(hinst.into());
         let title = HSTRING::from(app.title());
         let hwnd = CreateWindowExW(
             Default::default(),
@@ -1319,31 +1712,7 @@ pub fn open(app: Box<dyn App>) -> Option<isize> {
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-        let screen = GetDC(None);
-        let mdc = CreateCompatibleDC(Some(screen));
-        ReleaseDC(None, screen);
-        let state = State {
-            app,
-            theme,
-            backdrop,
-            fonts: Fonts::default(),
-            measure: GdiMeasure {
-                dc: mdc,
-                fonts: RefCell::new(Fonts::default()),
-                dpi,
-            },
-            htheme: OpenThemeData(Some(hwnd), w!("WINDOW")),
-            tracking: false,
-            timer: false,
-            pacer: None,
-            surrogate: None,
-            surface: None,
-        };
-        STATES.with(|s| {
-            if let Ok(mut m) = s.try_borrow_mut() {
-                m.insert(key(hwnd), state);
-            }
-        });
+        add_state(hwnd, app, theme, backdrop, dpi);
         // Re-run WM_NCCALCSIZE so the client area covers the caption.
         let _ = SetWindowPos(
             hwnd,
@@ -1415,6 +1784,255 @@ mod tests {
             assert!(started.elapsed() < std::time::Duration::from_secs(2), "still running");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// The reminder window: no caption or close box, always on top, never activated, not on
+    /// the taskbar.
+    #[test]
+    fn alert_window_styles() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+        };
+        let (style, ex) = alert_styles();
+        assert!(style.contains(WS_POPUP));
+        assert_eq!(style.0 & (WS_CAPTION.0 | WS_SYSMENU.0), 0);
+        for flag in [WS_EX_TOPMOST, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW] {
+            assert!(ex.contains(flag));
+        }
+        assert!(!ex.contains(WS_EX_APPWINDOW));
+    }
+
+    /// Clicking never activates it; closing (Alt+F4, the system menu) does nothing; the whole
+    /// window is client area (the app decides what drags it).
+    #[test]
+    fn alert_ignores_close_and_activation() {
+        const WM_MOUSEACTIVATE: u32 = 0x0021;
+        assert_eq!(bare_reply(WM_MOUSEACTIVATE, 0), Some(MA_NOACTIVATE));
+        assert_eq!(bare_reply(WM_CLOSE, 0), Some(0));
+        assert_eq!(bare_reply(WM_SYSCOMMAND, SC_CLOSE), Some(0));
+        // The low four bits of the command are used by the system.
+        assert_eq!(bare_reply(WM_SYSCOMMAND, SC_CLOSE | 2), Some(0));
+        assert_eq!(bare_reply(WM_NCHITTEST, 0), Some(HTCLIENT as isize));
+        assert_eq!(bare_reply(WM_SYSCOMMAND, SC_MINIMIZE), None);
+        assert_eq!(bare_reply(WM_PAINT, 0), None);
+        assert_eq!(bare_reply(WM_LBUTTONDOWN, 0), None);
+    }
+
+    #[test]
+    fn alert_opens_in_the_middle_of_the_work_area() {
+        assert_eq!(centered(Rect::new(0, 0, 1920, 1032), 420, 272), (750, 380));
+        // A taskbar on the left or top moves the work area.
+        assert_eq!(centered(Rect::new(60, 40, 1000, 800), 400, 200), (360, 340));
+        // Larger than the work area: its top-left corner stays reachable.
+        assert_eq!(centered(Rect::new(0, 0, 300, 200), 420, 272), (0, 0));
+    }
+
+    /// A dragged window follows the pointer and stays inside the work area.
+    #[test]
+    fn dragged_window_stays_on_the_work_area() {
+        let area = Rect::new(0, 0, 1920, 1032);
+        let drag = Drag {
+            cursor: (800, 500),
+            window: (750, 380),
+        };
+        assert_eq!(drag.position((830, 480), (420, 272), area), (780, 360));
+        assert_eq!(drag.position((-500, -500), (420, 272), area), (0, 0));
+        assert_eq!(drag.position((5000, 5000), (420, 272), area), (1500, 760));
+        // Another monitor, left of the primary one.
+        let left = Rect::new(-1920, 0, 1920, 1080);
+        assert_eq!(drag.position((-1000, 500), (420, 272), left), (-1050, 380));
+    }
+
+    /// S8: an app is told that the pointer was taken away; by default nothing happens.
+    #[test]
+    fn capture_loss_is_optional_for_apps() {
+        struct Plain;
+        impl App for Plain {
+            fn title(&self) -> String {
+                String::new()
+            }
+            fn paint(&mut self, _p: &PaintCx) -> Frame {
+                Frame::default()
+            }
+        }
+        assert!(!Plain.capture_lost());
+    }
+
+    /// Notes the mouse events it gets.
+    struct Recorder(std::rc::Rc<RefCell<Vec<&'static str>>>);
+
+    impl Recorder {
+        fn note(&self, what: &'static str) -> bool {
+            self.0.borrow_mut().push(what);
+            true
+        }
+    }
+
+    impl App for Recorder {
+        fn title(&self) -> String {
+            String::new()
+        }
+        fn paint(&mut self, _p: &PaintCx) -> Frame {
+            Frame::default()
+        }
+        fn mouse_down(&mut self, _x: i32, _y: i32, _cx: &EventCx) -> bool {
+            self.note("down")
+        }
+        fn mouse_up(&mut self, _x: i32, _y: i32, _cx: &EventCx) -> bool {
+            self.note("up")
+        }
+        fn capture_lost(&mut self) -> bool {
+            self.note("lost")
+        }
+    }
+
+    /// A window of the real class that is never shown, destroyed at the end of the test.
+    struct Hidden {
+        hwnd: HWND,
+        log: std::rc::Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Hidden {
+        fn new(alert: bool) -> Self {
+            let (style, ex) = if alert {
+                alert_styles()
+            } else {
+                (WS_OVERLAPPEDWINDOW, Default::default())
+            };
+            let log = std::rc::Rc::new(RefCell::new(Vec::new()));
+            // SAFETY: standard window creation; the window lives and dies on this thread.
+            let hwnd = unsafe {
+                let hinst = GetModuleHandleW(None).unwrap();
+                let class = register_class(hinst.into());
+                let title = w!("");
+                let hwnd = CreateWindowExW(
+                    ex,
+                    class,
+                    title,
+                    style,
+                    0,
+                    0,
+                    400,
+                    300,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .expect("a window");
+                add_state(hwnd, Box::new(Recorder(log.clone())), system_theme(), false, 96);
+                hwnd
+            };
+            Self { hwnd, log }
+        }
+
+        /// Sends a message with the pointer at (100, 200).
+        fn send(&self, msg: u32) {
+            use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+            // SAFETY: a message to our own window; it is handled before this returns.
+            unsafe { SendMessageW(self.hwnd, msg, Some(WPARAM(0)), Some(LPARAM(200 << 16 | 100))) };
+        }
+
+        fn has_capture(&self) -> bool {
+            // SAFETY: plain query for this thread.
+            unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd }
+        }
+
+        fn events(&self) -> Vec<&'static str> {
+            std::mem::take(&mut *self.log.borrow_mut())
+        }
+    }
+
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            close(key(self.hwnd));
+        }
+    }
+
+    const WM_CANCELMODE: u32 = 0x001F;
+
+    /// An ordinary press and release: the app hears of the release while it still holds the
+    /// press. `ReleaseCapture` announces the loss from inside `with_state`, where it is
+    /// ignored; reported to the app first, it would drop the press of every button.
+    #[test]
+    fn a_release_is_not_a_lost_capture() {
+        for alert in [false, true] {
+            let w = Hidden::new(alert);
+            w.send(WM_LBUTTONDOWN);
+            assert!(w.has_capture(), "alert {alert}");
+            w.send(WM_LBUTTONUP);
+            assert!(!w.has_capture(), "alert {alert}");
+            assert_eq!(w.events(), ["down", "up"], "alert {alert}");
+        }
+    }
+
+    /// The capture is lost while the button is held: the app is told, once. WM_CANCELMODE
+    /// makes `DefWindowProcW` release it (the system sends it for a message box, and
+    /// `EnableWindow` does).
+    #[test]
+    fn a_lost_capture_is_reported_once() {
+        for alert in [false, true] {
+            let w = Hidden::new(alert);
+            w.send(WM_LBUTTONDOWN);
+            w.send(WM_CANCELMODE);
+            assert!(!w.has_capture(), "alert {alert}");
+            assert_eq!(w.events(), ["down", "lost"], "alert {alert}");
+            w.send(WM_LBUTTONUP);
+            assert_eq!(w.events(), ["up"], "alert {alert}");
+        }
+    }
+
+    /// Another window takes the capture outside the handlers: the holder is told.
+    #[test]
+    fn a_capture_taken_by_another_window_is_reported() {
+        for alert in [false, true] {
+            let (w, other) = (Hidden::new(alert), Hidden::new(false));
+            w.send(WM_LBUTTONDOWN);
+            // SAFETY: both windows belong to this thread.
+            unsafe { SetCapture(other.hwnd) };
+            assert_eq!(w.events(), ["down", "lost"], "alert {alert}");
+            assert!(other.events().is_empty());
+        }
+    }
+
+    /// Losing the capture also ends the move of an alert window. The move is set up here, not
+    /// by a press: that reads the pointer's position, which fails while another desktop has
+    /// the input (lock screen, UAC prompt).
+    #[test]
+    fn a_lost_capture_ends_the_move_of_an_alert_window() {
+        let w = Hidden::new(true);
+        let moving = || with_state(w.hwnd, |st| st.drag.is_some()).unwrap();
+        with_state(w.hwnd, |st| {
+            st.drag = Some(Drag {
+                cursor: (100, 20),
+                window: (0, 0),
+            })
+        });
+        // SAFETY: a window of this thread; outside `with_state`, as in `bare_message`.
+        unsafe { SetCapture(w.hwnd) };
+        assert!(moving() && w.has_capture());
+        w.send(WM_CANCELMODE);
+        assert!(!moving() && !w.has_capture());
+        assert_eq!(w.events(), ["lost"]);
+    }
+
+    /// S2: an alert window that grew (a line was added to it) is moved back onto the work
+    /// area; one that fits stays where it is.
+    #[test]
+    fn grown_window_is_moved_back_onto_the_work_area() {
+        let area = Rect::new(0, 0, 1920, 1032);
+        assert_eq!(kept_inside((750, 380), (420, 300), area), (750, 380));
+        assert_eq!(kept_inside((750, 760), (420, 300), area), (750, 732), "the bottom edge");
+        assert_eq!(
+            kept_inside((1600, 100), (420, 300), area),
+            (1500, 100),
+            "the right edge"
+        );
+        assert_eq!(kept_inside((-30, -30), (420, 300), area), (0, 0));
+        // Larger than the work area: the top-left corner stays visible.
+        assert_eq!(kept_inside((10, 10), (420, 2000), area), (10, 0));
+        let left = Rect::new(-1920, 0, 1920, 1080);
+        assert_eq!(kept_inside((-400, 900), (420, 300), left), (-420, 780));
     }
 
     /// Nothing is repainted for a minimised window, even mid-animation.

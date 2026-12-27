@@ -1,0 +1,11 @@
+# Secret scan settings (ds check, ds audit). The default rules stay on.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SQLite3 Multiple Ciphers: macro names in the vendored extension header, not keys"
+targetRules = ["generic-api-key"]
+# By content only: ds audit ignores exceptions that name a path.
+regexTarget = "line"
+regexes = ['''^\s*#define sqlite3_\w+\s+sqlite3_api->\w+\s*$''']

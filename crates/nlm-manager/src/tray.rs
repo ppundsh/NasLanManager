@@ -27,6 +27,8 @@ const WM_STATUS: u32 = WM_APP + 2;
 const WM_REMOTE: u32 = WM_APP + 3;
 /// NAS or UPS state changed: maybe rebuild the jump list.
 const WM_JUMP: u32 = WM_APP + 4;
+/// The UPS countdown started, changed or ended: open, update or close its reminder window.
+const WM_COUNTDOWN: u32 = WM_APP + 5;
 const TRAY_ID: u32 = 1;
 const ID_OPEN: usize = 5;
 const ID_READ_ALL: usize = 10;
@@ -202,6 +204,22 @@ fn refresh_jump_list(_force: bool) {
     }
 }
 
+/// Called from the link thread when the countdown reminder has something to do.
+pub fn post_countdown() {
+    let h = HWND_VAL.load(Ordering::Acquire);
+    if h != 0 {
+        // SAFETY: posting to our own window; a stale handle just fails.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(h as *mut core::ffi::c_void)),
+                WM_COUNTDOWN,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 /// Called from the link thread when the status changed.
 pub fn post_status_changed() {
     let h = HWND_VAL.load(Ordering::Acquire);
@@ -362,6 +380,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             refresh_jump_list(false);
             LRESULT(0)
         }
+        WM_COUNTDOWN => {
+            crate::countdown::host::sync();
+            LRESULT(0)
+        }
         WM_STATUS => {
             update_tip(hwnd);
             center::status_changed();
@@ -418,6 +440,8 @@ pub fn run() {
         HWND_VAL.store(hwnd.0 as isize, Ordering::Release);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         add_icon(hwnd);
+        // A countdown reported before this window existed could not be posted here.
+        crate::countdown::host::sync();
         refresh_jump_list(true);
         Action::from_code(START_ACTION.load(Ordering::Acquire)).run();
 

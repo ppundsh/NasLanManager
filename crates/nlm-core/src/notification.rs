@@ -122,6 +122,8 @@ pub const MAX_TITLE_CHARS: usize = 512;
 pub const MAX_BODY_CHARS: usize = 64 * 1024;
 pub const MAX_RAW_BYTES: usize = 256 * 1024;
 pub const MAX_TAGS: usize = 16;
+/// Longer keys are replaced by their hash: a sender chooses them (a Message-ID).
+pub const MAX_KEY_BYTES: usize = 512;
 
 /// A notification as produced by a receiver, before it is stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +157,12 @@ impl NewNotification {
         if let Some(raw) = &mut self.raw {
             raw.truncate(MAX_RAW_BYTES);
         }
+        if let Some(key) = self.dedupe_key.as_mut().filter(|k| k.len() > MAX_KEY_BYTES) {
+            *key = format!(
+                "sha256:{}",
+                crate::update_core::hex(&crate::update_core::sha256(key.as_bytes()))
+            );
+        }
         self
     }
 }
@@ -169,6 +177,10 @@ pub struct Notification {
     pub severity: Severity,
     pub title: String,
     pub body: String,
+    /// `body` is only the beginning of the text: the list was too large to be sent whole. The
+    /// notification asked for by its id has all of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_cut: bool,
     pub tags: Vec<String>,
     pub folder: Folder,
     pub read: bool,
@@ -310,10 +322,13 @@ mod tests {
             body: String::new(),
             tags: (0..40).map(|i| i.to_string()).collect(),
             raw: Some(vec![0; MAX_RAW_BYTES + 10]),
-            dedupe_key: None,
+            dedupe_key: Some("k".repeat(MAX_KEY_BYTES + 1)),
             received_at: 0,
         }
         .clamp();
+        let key = n.dedupe_key.clone().unwrap();
+        assert!(key.starts_with("sha256:") && key.len() == 71, "{key}");
+        assert_eq!(n.clone().clamp().dedupe_key.unwrap(), key, "clamped once");
         assert_eq!(n.title.chars().count(), MAX_TITLE_CHARS);
         assert_eq!(n.tags.len(), MAX_TAGS);
         assert_eq!(n.raw.unwrap().len(), MAX_RAW_BYTES);

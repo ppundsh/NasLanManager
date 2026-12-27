@@ -21,6 +21,10 @@ pub enum UiCommand {
     /// Everything the overview shows.
     LoadOverview,
     Load(Query),
+    /// All of one notification whose body the list has only the beginning of
+    /// ([`Notification::body_cut`]). Answered with [`UiEvent::InboxOpened`], or with
+    /// [`UiEvent::InboxAnswered`] when it failed or the notification is gone.
+    Open(i64),
     SetRead(Vec<i64>, bool),
     SetPinned(Vec<i64>, bool),
     Archive(Vec<i64>),
@@ -38,7 +42,8 @@ pub enum UiCommand {
     /// Change one part of the configuration and apply it (runs `nlm-cli` elevated: UAC). The
     /// link merges the part into the configuration the service has now, so pages never
     /// overwrite each other's settings with stale copies.
-    ApplyConfig(Box<ConfigChange>),
+    /// The answer ([`UiEvent::NetworkApplied`]) goes to the page that asked, named here.
+    ApplyConfig(Origin, Box<ConfigChange>),
     /// Settings and state of the receivers (e-mail, syslog).
     LoadReceivers,
     /// Replace the receivers' TLS certificate (runs `nlm-cli cert renew` elevated: UAC).
@@ -49,8 +54,9 @@ pub enum UiCommand {
     /// A test message through a channel as it is in the draft (saved or not); the typed
     /// secret if there is one.
     TestChannel(Box<nlm_core::forward::Channel>, Option<String>),
-    /// Queue all failed deliveries again.
-    RetryDeliveries,
+    /// An operation of a page. Answered on every path, success included, with
+    /// [`UiEvent::Operated`] for the page named here.
+    Operate(Origin, Operation),
     /// UPS configuration, state and history of the last `hours`.
     LoadUps(u32),
     /// UPS history between two times (a zoomed chart).
@@ -71,12 +77,13 @@ pub enum UiCommand {
     UpsRun(String),
     /// Forget the runtime learned from discharges (elevated, through UAC).
     ResetUpsCalibration,
+    /// Cancel the countdown from the tray, where no page shows the outcome (a page sends
+    /// [`UiCommand::Operate`]).
     CancelShutdown,
     /// NAS configuration and state.
     LoadNas,
     /// The configuration and the protection status for the network protection page.
     LoadGuard,
-    NasRefresh,
     NasTest {
         url: String,
         /// None: the stored one.
@@ -89,6 +96,37 @@ pub enum UiCommand {
     CheckUpdate,
     /// Download and verify, then start the installer (UAC).
     InstallUpdate,
+}
+
+/// The page that saves settings. Saves are answered one by one, possibly after the user
+/// has gone on to another page and saved there too: each answer names its page. The UPS
+/// and the NAS have two instances each (the state page and the one under Settings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Network,
+    Receivers,
+    Forward,
+    Ups,
+    UpsSettings,
+    Nas,
+    NasSettings,
+    Guard,
+    About,
+}
+
+#[cfg(test)]
+impl Origin {
+    pub const ALL: [Origin; 9] = [
+        Origin::Network,
+        Origin::Receivers,
+        Origin::Forward,
+        Origin::Ups,
+        Origin::UpsSettings,
+        Origin::Nas,
+        Origin::NasSettings,
+        Origin::Guard,
+        Origin::About,
+    ];
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -277,6 +315,67 @@ pub struct NetView {
     pub dhcp: DhcpStatus,
 }
 
+/// What a page asks the service to do, besides changing settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    /// Cancel the UPS shutdown countdown.
+    CancelShutdown,
+    /// Read the NAS now.
+    RefreshNas,
+    /// Queue all failed deliveries again.
+    RetryDeliveries,
+}
+
+#[cfg(test)]
+impl Operation {
+    pub const ALL: [Operation; 3] = [
+        Operation::CancelShutdown,
+        Operation::RefreshNas,
+        Operation::RetryDeliveries,
+    ];
+}
+
+/// The kind of request a [`UiEvent::Error`] answers. Every page sees every error and takes
+/// only the kinds it sends itself; a save, a test and the other requests with an answer of
+/// their own never fail through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Asked {
+    /// Reading, changing or running the retention policy.
+    Retention,
+    /// `LoadNetwork`.
+    Network,
+    /// `LoadReceivers`.
+    Receivers,
+    /// `LoadForward`.
+    Forward,
+    /// The settings and the state of `LoadUps` (its history: [`UiEvent::UpsHistoryFailed`]).
+    Ups,
+    /// `LoadNas`.
+    Nas,
+    /// `LoadGuard`.
+    Guard,
+    /// `LoadUpdates`.
+    Updates,
+    /// Requests no page waits for (the tray's).
+    #[default]
+    Other,
+}
+
+#[cfg(test)]
+impl Asked {
+    pub const ALL: [Asked; 9] = [
+        Asked::Retention,
+        Asked::Network,
+        Asked::Receivers,
+        Asked::Forward,
+        Asked::Ups,
+        Asked::Nas,
+        Asked::Guard,
+        Asked::Updates,
+        Asked::Other,
+    ];
+}
+
 /// Answers and data for the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiEvent {
@@ -284,15 +383,25 @@ pub enum UiEvent {
     Guard(Box<(AppConfig, nlm_core::guard::GuardStatus)>),
     /// The list for the inbox page's current query.
     Inbox(Vec<Notification>),
+    /// The answer to [`UiCommand::Open`].
+    InboxOpened(Box<Notification>),
     /// The retention policy stored by the service.
     Retention(RetentionPolicy),
     /// Result of "run now".
     RetentionApplied(RetentionReport),
-    /// A request failed; shown on the page that sent it.
-    Error(String),
+    /// A request that has no answer of its own failed (reads, inbox and retention
+    /// requests): which kind, and why. Shown by the page that sends that kind.
+    Error(Asked, String),
     Network(Box<NetView>),
-    /// Result of ApplyConfig: the steps done, or why it failed / was cancelled.
-    NetworkApplied(Result<Vec<String>, String>),
+    /// Result of ApplyConfig, for the page that asked: the steps done, or why it failed /
+    /// was cancelled.
+    NetworkApplied(Origin, Result<Vec<String>, String>),
+    /// How a request of the notification center ended (the request itself, so that the page
+    /// knows what to undo). It comes before the list that follows a change; for a `Load`, or
+    /// when only that list failed (then as a `Load`), it is about the list.
+    InboxAnswered(Box<UiCommand>, Result<(), String>),
+    /// Result of [`UiCommand::Operate`], for the page that asked.
+    Operated(Origin, Result<(), String>),
     Receivers(Box<ReceiversView>),
     /// A receiver's state changed (pushed by the service).
     SmtpStatus(SmtpStatus),
@@ -312,6 +421,9 @@ pub enum UiEvent {
     Ups(Box<UpsView>),
     UpsStatus(Box<nlm_core::ups::UpsStatus>),
     UpsHistory(Vec<nlm_core::ups::UpsSample>, nlm_core::ups::UpsStats),
+    /// The history could not be read (the range of `LoadUps`, or `LoadUpsRange`): why. The
+    /// settings and the state are answered apart from it.
+    UpsHistoryFailed(String),
     /// The last hour of history: the start of the live trend.
     UpsRecent(Vec<nlm_core::ups::UpsSample>),
     UpsTested(Result<Vec<String>, String>),

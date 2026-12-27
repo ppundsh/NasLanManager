@@ -391,6 +391,47 @@ mod tests {
         assert_eq!(idx[2].path, "設定 › 裝置 › UPS 與自動關機");
     }
 
+    /// The "lost connection" switch is found by its name in every language; the result's
+    /// label is the one its page records, so it can be scrolled to.
+    #[test]
+    fn the_link_loss_setting_is_found() {
+        use crate::bridge::{UiEvent, UpsView};
+        use crate::form::FormPage;
+        let m = nlm_fluent::frame::ApproxMeasure { dpi: 96 };
+        for (l, queries, name) in [
+            (Lang::Zh, ["失去 UPS", "連線時也關機"], "失去 UPS 連線時也關機"),
+            (
+                Lang::En,
+                ["connection is lost", "shut down when"],
+                "Also shut down when the UPS connection is lost",
+            ),
+            (
+                Lang::Ja,
+                ["接続が失われた", "UPS との接続"],
+                "UPS との接続が失われた場合もシャットダウン",
+            ),
+        ] {
+            let mut page = crate::ups::UpsPage::settings(l);
+            let mut config = nlm_core::ups::UpsConfig::default();
+            config.shutdown.enabled = true;
+            page.apply(UiEvent::Ups(Box::new(UpsView {
+                config,
+                status: Default::default(),
+                host: "192.168.137.1".parse().unwrap(),
+                reservations: Vec::new(),
+            })));
+            let (_, labels) = crate::form::record_labels(|| page.build(Rect::new(0, 0, 945, 700), 96, &m));
+            let index = assemble(l, vec![(SetSub::Ups, labels.into_iter().map(|(t, _)| t).collect())]);
+            for q in queries {
+                let hits = search(&index, q);
+                assert!(
+                    hits.iter().any(|e| e.label == name && e.sub == SetSub::Ups),
+                    "{q}: {hits:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn keys_move_open_and_clear() {
         let now = Instant::now();

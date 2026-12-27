@@ -540,6 +540,7 @@ mod tests {
             severity,
             title: title.into(),
             body: "body text".into(),
+            body_cut: false,
             tags: vec![],
             folder: Folder::Inbox,
             read: false,

@@ -3,9 +3,10 @@
 //! and what needs settings elsewhere (a button opens that area). Switches save at once
 //! (UAC); the limits are edited in a dialog. The top card shows what the protection found.
 
-use crate::bridge::{ConfigChange, UiCommand, UiEvent};
+use crate::bridge::{Asked, ConfigChange, Origin, UiCommand, UiEvent};
 use crate::form::{
-    begin_card, begin_dialog, card_header, end_card, end_dialog, field_row, para_lines, seam, El, Form, FormPage, Tone,
+    begin_card, begin_dialog, card_header, end_card, end_dialog, field_row, para_lines, read_error_row, seam, El, Form,
+    FormPage, Reading, Tone,
 };
 use crate::settings_home::SetSub;
 use crate::text::{tr, Lang};
@@ -37,6 +38,8 @@ pub enum Target {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardHit {
+    /// Read the settings again (after a failed read).
+    Reload,
     Toggle(Item),
     EditLimits(Limits),
     Save,
@@ -103,6 +106,8 @@ pub struct GuardPage {
     /// The limits dialog, while open.
     editing: Option<Limits>,
     busy: bool,
+    /// Reading the settings: what saves them waits for it.
+    reading: Reading,
     result: Option<Result<(), String>>,
     pub connected: bool,
     pub cmds: Vec<UiCommand>,
@@ -129,6 +134,7 @@ impl GuardPage {
             data: None,
             editing: None,
             busy: false,
+            reading: Reading::default(),
             result: None,
             connected: false,
             cmds: Vec::new(),
@@ -138,13 +144,17 @@ impl GuardPage {
     }
 
     pub fn load(&mut self) {
+        self.reading.ask();
         self.cmds.push(UiCommand::LoadGuard);
     }
 
     pub fn apply(&mut self, ev: UiEvent) {
         match ev {
-            UiEvent::Guard(d) => self.data = Some(*d),
-            UiEvent::NetworkApplied(r) if self.busy => {
+            UiEvent::Guard(d) => {
+                self.data = Some(*d);
+                self.reading.done(self.form.now());
+            }
+            UiEvent::NetworkApplied(o, r) if o == Origin::Guard && self.busy => {
                 self.busy = false;
                 match r {
                     Ok(_) => {
@@ -155,12 +165,23 @@ impl GuardPage {
                     Err(e) => self.result = Some(Err(e)),
                 }
             }
-            UiEvent::Error(e) if self.busy => {
-                self.busy = false;
-                self.result = Some(Err(e));
-            }
+            // Only what this page shows ends with an error: reading its settings. A save and
+            // the rest have an answer of their own on every path (this never ends them).
+            UiEvent::Error(Asked::Guard, e) => self.reading.fail(&e, self.form.now()),
             _ => {}
         }
+    }
+
+    /// The message of a failed read, if any; returns the y below.
+    fn load_error_row(
+        &self,
+        v: &mut Vec<El<GuardHit, GField>>,
+        at: (i32, i32, i32),
+        dpi: u32,
+        ms: &dyn Measure,
+    ) -> i32 {
+        let state = (&self.reading, self.connected);
+        read_error_row(v, at, state, GuardHit::Reload, self.lang, self.form.now(), dpi, ms)
     }
 
     fn save(&mut self, g: GuardConfig, trust_fsd: bool) {
@@ -173,10 +194,10 @@ impl GuardPage {
         }
         self.busy = true;
         self.result = None;
-        self.cmds.push(UiCommand::ApplyConfig(Box::new(ConfigChange::Guard {
-            guard: g,
-            trust_fsd,
-        })));
+        self.cmds.push(UiCommand::ApplyConfig(
+            Origin::Guard,
+            Box::new(ConfigChange::Guard { guard: g, trust_fsd }),
+        ));
     }
 
     fn fill(&mut self) {
@@ -675,17 +696,28 @@ impl FormPage for GuardPage {
                 GuardHit::Save,
                 tr(l, "儲存", "Save"),
                 true,
-                self.connected && !self.busy,
+                self.connected && !self.busy && self.reading.error().is_none(),
             ),
             (GuardHit::Cancel, tr(l, "取消", "Cancel"), !self.busy),
             dpi,
             ms,
         );
-        end_dialog(&mut v, panel, y + s(56), dpi);
+        let bottom = self.load_error_row(&mut v, (x + pad, y + s(8) + s(32), cw - 2 * pad), dpi, ms) + s(16);
+        end_dialog(&mut v, panel, bottom, dpi);
         Some(v)
     }
 
     fn click(&mut self, h: GuardHit) {
+        if h == GuardHit::Reload {
+            if self.reading.can_retry() {
+                self.load();
+            }
+            return;
+        }
+        // What saves the settings starts only from settings that are up to date.
+        if matches!(h, GuardHit::Toggle(_) | GuardHit::EditLimits(_) | GuardHit::Save) && !self.reading.settled() {
+            return;
+        }
         let Some((c, _)) = self.data.clone() else { return };
         match h {
             GuardHit::Toggle(item) => {
@@ -732,6 +764,7 @@ impl FormPage for GuardPage {
             }
             GuardHit::Go(t) => self.goto = Some(t),
             GuardHit::Refresh => self.load(),
+            GuardHit::Reload => {} // Above: it works without data.
         }
     }
 
@@ -744,7 +777,13 @@ impl FormPage for GuardPage {
         let gap = s(m::CARD_GAP);
         let mut v = Vec::new();
         let mut y = s(m::FIRST_CARD_Y);
+        let failed = self.reading.error().is_some();
+        y = self.load_error_row(&mut v, (x, y, cw), dpi, ms);
+        y += self.reading.notice.part(gap, self.form.now());
         let Some((c, st)) = &self.data else {
+            if failed {
+                return (v, y + s(24));
+            }
             v.push(El::Text(
                 Rect::new(x, y, cw, s(20)),
                 if self.connected {
@@ -829,7 +868,7 @@ impl FormPage for GuardPage {
             }
         }
         // ---- one card per protocol
-        let busy_or_off = !self.connected || self.busy;
+        let busy_or_off = !self.connected || self.busy || failed;
         for sec in self.sections(c, st) {
             let ci = begin_card(&mut v, x, y, cw);
             let hy = card_header(&mut v, x, y, cw, &sec.title, None, dpi);
@@ -923,8 +962,9 @@ impl FormPage for GuardPage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::bridge::Asked;
     use nlm_fluent::frame::ApproxMeasure;
 
     #[test]
@@ -945,7 +985,7 @@ mod tests {
         // A switch saves at once (UAC), with the other settings unchanged.
         p.click(GuardHit::Toggle(Item::ArpPin));
         match p.cmds.last() {
-            Some(UiCommand::ApplyConfig(c)) => match &**c {
+            Some(UiCommand::ApplyConfig(_, c)) => match &**c {
                 ConfigChange::Guard { guard, trust_fsd } => {
                     assert!(guard.arp_pin && guard.arp_watch && !*trust_fsd);
                 }
@@ -953,7 +993,9 @@ mod tests {
             },
             other => panic!("{other:?}"),
         }
-        p.apply(UiEvent::NetworkApplied(Ok(vec![])));
+        p.apply(UiEvent::NetworkApplied(Origin::Guard, Ok(vec![])));
+        // The settings are read again after a save.
+        p.apply(UiEvent::Guard(Box::new((AppConfig::default(), GuardStatus::default()))));
         // DHCP rate and starvation are one row with one Edit; the connection rate is its own.
         let edits: Vec<Limits> = els
             .iter()
@@ -986,7 +1028,7 @@ mod tests {
         p.click(GuardHit::Save);
         assert!(matches!(
             p.cmds.last(),
-            Some(UiCommand::ApplyConfig(c)) if matches!(&**c, ConfigChange::Guard { guard, .. } if guard.dhcp_rate == 5)
+            Some(UiCommand::ApplyConfig(_, c)) if matches!(&**c, ConfigChange::Guard { guard, .. } if guard.dhcp_rate == 5)
         ));
         p.click(GuardHit::Go(Target::Sub(SetSub::Smtp)));
         assert_eq!(p.goto, Some(Target::Sub(SetSub::Smtp)));
@@ -1050,6 +1092,279 @@ mod tests {
             link(&p.sections(&c, &GuardStatus::default())),
             Some(("開啟".to_string(), true))
         );
+    }
+
+    /// The settings read and a save under way.
+    /// Whether `p` is waiting for the answer to a save (for the control center's tests).
+    pub(crate) fn is_saving(p: &GuardPage) -> bool {
+        p.busy
+    }
+
+    pub(crate) fn saving() -> GuardPage {
+        let mut p = GuardPage::new(Lang::Zh);
+        p.connected = true;
+        p.apply(UiEvent::Guard(Box::new((AppConfig::default(), GuardStatus::default()))));
+        p.click(GuardHit::Toggle(Item::ArpPin));
+        assert!(p.busy);
+        p
+    }
+
+    /// S10: another page's answer to its save is not this page's.
+    #[test]
+    fn another_pages_answer_is_not_this_pages() {
+        let mut p = saving();
+        for other in Origin::ALL.into_iter().filter(|o| *o != Origin::Guard) {
+            p.apply(UiEvent::NetworkApplied(other, Err("another page".into())));
+        }
+        assert!(p.busy && p.result.is_none());
+        p.apply(UiEvent::NetworkApplied(Origin::Guard, Err("已取消".into())));
+        assert!(!p.busy);
+        assert_eq!(p.result, Some(Err("已取消".into())));
+    }
+
+    /// I5: every save ends with its own answer, so an error arriving meanwhile is another
+    /// request's: the page goes on saving and then shows what its save answered. (Saving is
+    /// the only thing this page waits for.)
+    #[test]
+    fn an_error_is_not_the_answer_to_a_save() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 700);
+        let texts = |p: &GuardPage| -> Vec<String> {
+            p.build(panel, 96, &m)
+                .0
+                .into_iter()
+                .filter_map(|e| match e {
+                    El::Text(_, t, ..) | El::Para(_, t, ..) => Some(t),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut p = saving();
+        for kind in Asked::ALL {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert!(p.busy && p.result.is_none());
+        assert!(!texts(&p).iter().any(|x| x.contains("pipe")));
+        // Still saving: the switches wait.
+        let (els, _) = p.build(panel, 96, &m);
+        assert!(els.iter().all(|e| !matches!(e, El::Toggle(_, _, _, true))));
+        p.apply(UiEvent::NetworkApplied(Origin::Guard, Err("已取消".into())));
+        assert!(!p.busy);
+        assert!(texts(&p).iter().any(|x| x == "已取消"));
+    }
+
+    /// A failed read is said so with "read again"; what saves settings is greyed and does
+    /// nothing until a read succeeds, and no default is shown as if it had been read.
+    #[test]
+    fn a_failed_read_is_shown_and_can_be_retried() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 700);
+        let texts = |els: &[El<GuardHit, GField>]| -> Vec<String> {
+            els.iter()
+                .filter_map(|e| match e {
+                    El::Text(_, t, ..) | El::Para(_, t, ..) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let retry = |els: &[El<GuardHit, GField>]| {
+            els.iter().find_map(|e| match e {
+                El::Subtle(r, GuardHit::Reload, label, on) => Some((*r, label.clone(), *on)),
+                _ => None,
+            })
+        };
+        // The enabled state of everything that saves.
+        let saving = |els: &[El<GuardHit, GField>]| -> Vec<bool> {
+            els.iter()
+                .filter_map(|e| match e {
+                    El::Toggle(_, GuardHit::Toggle(_), _, on) => Some(*on),
+                    El::Subtle(_, GuardHit::EditLimits(_), _, on) => Some(*on),
+                    _ => None,
+                })
+                .collect()
+        };
+        let loads = |p: &GuardPage| p.cmds.iter().filter(|c| **c == UiCommand::LoadGuard).count();
+        let saves = |p: &GuardPage| p.cmds.iter().any(|c| matches!(c, UiCommand::ApplyConfig(..)));
+        for (lang, want, button) in [
+            (Lang::Zh, "無法讀取：pipe", "重新讀取"),
+            (Lang::En, "Cannot read: pipe", "Read again"),
+            (Lang::Ja, "読み取れません：pipe", "再読み込み"),
+        ] {
+            // The very first read fails.
+            let mut p = GuardPage::new(lang);
+            p.connected = true;
+            p.load();
+            p.apply(UiEvent::Error(Asked::Guard, "pi\u{202E}pe".into()));
+            let els = p.build(panel, 96, &m).0;
+            let shown = texts(&els);
+            assert!(shown.iter().any(|t| t == want), "{shown:?}");
+            assert!(!shown.iter().any(|t| t == tr(lang, "載入中…", "Loading…")));
+            let (r, label, on) = retry(&els).expect("a retry button");
+            assert!((label.as_str(), on) == (button, true));
+            assert!(
+                !els.iter().any(|e| matches!(e, El::Toggle(..))),
+                "no default on a switch"
+            );
+
+            for h in [
+                GuardHit::Toggle(Item::RogueDhcp),
+                GuardHit::Toggle(Item::ArpWatch),
+                GuardHit::Toggle(Item::UnknownDevice),
+                GuardHit::Toggle(Item::ArpPin),
+                GuardHit::Toggle(Item::StrictMac),
+                GuardHit::Toggle(Item::TrustFsd),
+                GuardHit::EditLimits(Limits::Dhcp),
+                GuardHit::EditLimits(Limits::Connections),
+                GuardHit::Save,
+            ] {
+                p.click(h);
+            }
+            assert!(!saves(&p) && p.modal(panel, 96, &m).is_none());
+            assert_eq!(
+                p.page_hit(r.x + 3, r.y + 3, panel, 96, &m),
+                Some(crate::form::Hit::Do(GuardHit::Reload))
+            );
+            p.click(GuardHit::Reload);
+            p.click(GuardHit::Reload);
+            assert_eq!(loads(&p), 2, "one read at a time");
+            // The message stays until the answer; the button waits.
+            let els = p.build(panel, 96, &m).0;
+            assert!(texts(&els).iter().any(|t| t == want) && !retry(&els).unwrap().2);
+            p.apply(UiEvent::Guard(Box::default()));
+            let els = p.build(panel, 96, &m).0;
+            assert!(!texts(&els).iter().any(|t| t == want) && retry(&els).is_none());
+            assert!(!saving(&els).is_empty() && saving(&els).iter().all(|on| *on));
+            // Being read again: the same look, but nothing is saved from the old copy.
+            p.load();
+            assert!(saving(&p.build(panel, 96, &m).0).iter().all(|on| *on));
+            for h in [
+                GuardHit::Toggle(Item::RogueDhcp),
+                GuardHit::Toggle(Item::ArpWatch),
+                GuardHit::Toggle(Item::UnknownDevice),
+                GuardHit::Toggle(Item::ArpPin),
+                GuardHit::Toggle(Item::StrictMac),
+                GuardHit::Toggle(Item::TrustFsd),
+                GuardHit::EditLimits(Limits::Dhcp),
+                GuardHit::EditLimits(Limits::Connections),
+                GuardHit::Save,
+            ] {
+                p.click(h);
+            }
+            assert!(!saves(&p) && p.modal(panel, 96, &m).is_none());
+            // That read fails: what was read stays, what would save it is greyed.
+            p.apply(UiEvent::Error(Asked::Guard, "pipe".into()));
+            let els = p.build(panel, 96, &m).0;
+            assert!(retry(&els).unwrap().2);
+            assert!(!saving(&els).is_empty() && saving(&els).iter().all(|on| !*on));
+            for h in [
+                GuardHit::Toggle(Item::RogueDhcp),
+                GuardHit::Toggle(Item::ArpWatch),
+                GuardHit::Toggle(Item::UnknownDevice),
+                GuardHit::Toggle(Item::ArpPin),
+                GuardHit::Toggle(Item::StrictMac),
+                GuardHit::Toggle(Item::TrustFsd),
+                GuardHit::EditLimits(Limits::Dhcp),
+                GuardHit::EditLimits(Limits::Connections),
+                GuardHit::Save,
+            ] {
+                p.click(h);
+            }
+            assert!(!saves(&p) && p.modal(panel, 96, &m).is_none());
+            // Not connected: "read again" cannot be used.
+            p.connected = false;
+            assert!(!retry(&p.build(panel, 96, &m).0).unwrap().2);
+        }
+    }
+
+    /// A read that fails while a save is under way is noted, and the save goes on.
+    #[test]
+    fn a_failed_read_does_not_end_a_save() {
+        let mut p = saving();
+        p.load();
+        p.apply(UiEvent::Error(Asked::Guard, "pipe".into()));
+        assert!(p.busy && p.result.is_none());
+        assert_eq!(p.reading.error(), Some("pipe"));
+        p.apply(UiEvent::NetworkApplied(Origin::Guard, Err("no".into())));
+        assert!(!p.busy && p.result == Some(Err("no".into())));
+    }
+
+    /// Another page's failed read is not shown here.
+    #[test]
+    fn only_its_own_failed_read_is_shown() {
+        let mut p = GuardPage::new(Lang::Zh);
+        p.connected = true;
+        p.load();
+        for kind in Asked::ALL.into_iter().filter(|k| *k != Asked::Guard) {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert_eq!(p.reading.error(), None);
+        p.apply(UiEvent::Error(Asked::Guard, "pipe".into()));
+        assert_eq!(p.reading.error(), Some("pipe"));
+    }
+
+    /// In the open limits dialog the message is there too, and its save waits for a read.
+    #[test]
+    fn a_failed_read_is_shown_in_the_dialog() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 700);
+        for which in [Limits::Dhcp, Limits::Connections] {
+            let mut p = GuardPage::new(Lang::Zh);
+            p.connected = true;
+            p.apply(UiEvent::Guard(Box::default()));
+            p.click(GuardHit::EditLimits(which));
+            p.load();
+            p.apply(UiEvent::Error(Asked::Guard, "pipe".into()));
+            p.cmds.clear();
+            p.click(GuardHit::Save);
+            assert_eq!(p.cmds, []);
+            let els = p.modal(panel, 96, &m).unwrap();
+            assert!(els
+                .iter()
+                .any(|e| matches!(e, El::Text(_, t, ..) if t == "無法讀取：pipe")));
+            assert!(els
+                .iter()
+                .any(|e| matches!(e, El::Subtle(_, GuardHit::Reload, _, true))));
+            assert!(els
+                .iter()
+                .any(|e| matches!(e, El::Confirm(_, GuardHit::Save, _, _, false))));
+            p.click(GuardHit::Reload);
+            assert_eq!(p.cmds, [UiCommand::LoadGuard]);
+        }
+    }
+
+    /// The line of a failed read slides in and out: read before or not, and in the dialog.
+    #[test]
+    fn the_message_of_a_failed_read_slides() {
+        for (read, limits) in [
+            (true, None),
+            (false, None),
+            (true, Some(Limits::Dhcp)),
+            (true, Some(Limits::Connections)),
+        ] {
+            crate::form::notice_checks::check(
+                || {
+                    let mut p = GuardPage::new(Lang::Zh);
+                    p.connected = true;
+                    if read {
+                        p.apply(UiEvent::Guard(Box::default()));
+                    }
+                    if let Some(which) = limits {
+                        p.click(GuardHit::EditLimits(which));
+                        assert!(p.editing.is_some());
+                    }
+                    p
+                },
+                |p, why| {
+                    p.load();
+                    p.apply(UiEvent::Error(Asked::Guard, why.into()));
+                },
+                |p| {
+                    p.load();
+                    p.apply(UiEvent::Guard(Box::default()));
+                },
+                Some(GuardHit::Reload),
+            );
+        }
     }
 }
 

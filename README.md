@@ -14,17 +14,30 @@ Windows 11 上管理「網路線直連 NAS」的工具：直連網段 DHCP／Win
 | **轉發** | **網路防護** |
 | ![轉發：接收來源、通道與規則](docs/images/forward.jpg) | ![網路防護：DHCP 與 ARP 的防護設定](docs/images/network-protection.jpg) |
 
-## 安裝程式
+## 安裝
 
-```powershell
-scripts\build-installer.ps1          # 產生 dist\NasLanManager-Setup-<版本>.exe（-Debug 為除錯版）
-dist\NasLanManager-Setup-0.1.0.exe   # 安裝到 %ProgramFiles%\NasLanManager（需要系統管理員）
-```
+1. 從 [Releases](https://github.com/ppundsh/NasLanManager/releases/latest) 下載 `naslanmanager-<版本>-windows-x64-setup.exe`。
+2. 執行安裝程式。安裝到 `%ProgramFiles%\NasLanManager`，需要系統管理員權限。
+3. 從系統匣圖示開啟控制中心，在「直連網路」選擇連接 NAS 的網卡與模式。
 
-| 參數 | 作用 |
+適用於 64 位元（x64）的 Windows 11。
+
+| 安裝程式參數 | 作用 |
 |---|---|
 | （無） | 確認後安裝或覆蓋安裝 |
 | `--quiet` | 靜默安裝 |
 | `--dir <資料夾>` | 指定安裝資料夾（必須不存在、是空的，或已安裝 NasLanManager） |
-| `--update [--wait-pid <PID>]` | 就地更新（之後由自動更新使用） |
 | `--uninstall [--quiet] [--purge-data]` | 解除安裝；`--purge-data` 連同 `%ProgramData%\NasLanManager` 的通知歷史、設定與金鑰一起刪除 |
+
+## 更新
+
+「關於」頁可以檢查並安裝新版本。安裝前會驗證下載檔案的簽章與維護者的核准，任一項不符就不安裝。
+
+## 從原始碼建置
+
+需要 Rust（`x86_64-pc-windows-msvc`）與 Visual Studio 的 C++ 建置工具。
+
+```powershell
+cargo test --workspace
+scripts\build-installer.ps1    # 產生 dist\NasLanManager-Setup-<版本>-x64.exe
+```

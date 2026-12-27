@@ -21,7 +21,8 @@ mod winservice;
 
 pub const SERVICE_NAME: &str = nlm_core::PRODUCT;
 
-/// Runs until `shutdown` flips to true.
+/// Runs until `shutdown` flips to true. The console mode (`dev`) also ends, with the error,
+/// when its pipe fails; the installed service keeps running then (see `pipe_server::run`).
 pub async fn run(dev: bool, mut shutdown: watch::Receiver<bool>) -> Result<(), Box<dyn std::error::Error>> {
     let dir = paths::data_dir(dev);
     #[cfg(windows)]
@@ -133,23 +134,27 @@ pub async fn run(dev: bool, mut shutdown: watch::Receiver<bool>) -> Result<(), B
         });
     }
 
+    // Until told to stop. The installed service keeps running without its pipe (and tries
+    // it again); only the console mode ends when the pipe fails, through the same steps as
+    // any stop.
     #[cfg(windows)]
-    {
-        let name = nlm_ipc::pipe::pipe_name(dev);
-        let server = tokio::spawn(nlm_service::pipe_server::serve(app.clone(), name, shutdown.clone()));
-        let _ = shutdown.changed().await;
-        match server.await {
-            Ok(Err(e)) => error!("pipe server: {e}"),
-            Err(e) => error!("pipe server task: {e}"),
-            Ok(Ok(())) => {}
-        }
-    }
+    let pipe = nlm_service::pipe_server::run(app.clone(), nlm_ipc::pipe::pipe_name(dev), dev, &mut shutdown).await;
     #[cfg(not(windows))]
     {
         let _ = shutdown.changed().await;
     }
     app.wait_network_idle(Duration::from_secs(60)).await;
     dhcp.stop();
+    if let Some(u) = app.ups_handle() {
+        u.wait_recorded();
+    }
+    #[cfg(windows)]
+    if let Err(failed) = pipe {
+        // The console prints it and exits with 1.
+        error!("stopped: {failed}");
+        log::logger().flush();
+        return Err(failed.into());
+    }
     info!("stopped");
     log::logger().flush();
     Ok(())

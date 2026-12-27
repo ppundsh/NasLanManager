@@ -7,11 +7,13 @@ use crate::app::App;
 use crate::httpc::{self, SendError};
 use crate::now;
 use log::{info, warn};
+use nlm_core::config::AppConfig;
 use nlm_core::forward::{secret_name, Channel, ChannelKind, ForwardConfig, ForwardStatus, LocalTime, Outgoing};
 use nlm_core::notification::Severity;
 use nlm_ipc::Event;
+use nlm_store::Store;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, Notify};
@@ -21,6 +23,11 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const BACKOFF: [i64; 8] = [30, 120, 600, 1800, 3600, 7200, 14_400, 28_800];
 const PER_MINUTE: u32 = 20;
 const BATCH: u32 = 20;
+/// Seconds until a channel without its secret is looked at again.
+const HOLD: i64 = 60;
+/// Why nothing is sent, for the status, the answer to a test and the log.
+const ENTER_AGAIN: &str =
+    "the password / token of this channel is missing or cannot be read: enter it again; messages wait until then";
 const IDLE: Duration = Duration::from_secs(30);
 
 /// Local weekday and minute (rule time windows).
@@ -74,10 +81,17 @@ impl ForwardHandle {
     }
 }
 
-/// Counts per channel from the store, with whether each secret is stored.
-pub fn read_status(app: &App, channels: &[Channel]) -> ForwardStatus {
-    let store = app.store();
-    let list = channels
+/// Counts per channel from the store, with whether each secret is stored. What a channel that
+/// waits for its secret needs is shown as its last error, but not stored as one. Not in the
+/// middle of a change of the settings, when secrets are missing for a moment.
+pub async fn read_status(app: &App) -> ForwardStatus {
+    app.with_store(status_of).await
+}
+
+fn status_of(cfg: &AppConfig, store: &Store) -> ForwardStatus {
+    let list = cfg
+        .forward
+        .channels
         .iter()
         .map(|c| {
             let mut s = store.delivery_status(&c.id).unwrap_or_default();
@@ -87,14 +101,17 @@ pub fn read_status(app: &App, channels: &[Channel]) -> ForwardStatus {
                 .ok()
                 .flatten()
                 .is_some_and(|v| !v.is_empty());
+            if stored_secret(store, &c.id).is_none() {
+                s.last_error = Some(ENTER_AGAIN.into());
+            }
             s
         })
         .collect();
     ForwardStatus { channels: list }
 }
 
-fn refresh(app: &App, h: &ForwardHandle, channels: &[Channel]) {
-    let st = read_status(app, channels);
+async fn refresh(app: &App, h: &ForwardHandle) {
+    let st = read_status(app).await;
     let changed = {
         let mut cur = h.status.lock().unwrap_or_else(|p| p.into_inner());
         let changed = *cur != st;
@@ -111,6 +128,8 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> ForwardHandle {
     let handle = h.clone();
     tokio::spawn(async move {
         let mut rate: HashMap<String, (i64, u32)> = HashMap::new();
+        // Channels held back, as logged.
+        let mut held: HashSet<String> = HashSet::new();
         let mut last_tidy = 0;
         loop {
             let cfg = app.config().await.forward;
@@ -129,13 +148,23 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> ForwardHandle {
             for d in due {
                 let t = now();
                 let store_err = |e| warn!("forward: updating the queue failed: {e}");
-                let Some(ch) = cfg.channel(&d.channel).filter(|c| c.enabled) else {
+                // As it is now: the settings may have changed while the last one was sent.
+                let Some((ch, secret)) = access(&app, &d.channel).await.filter(|(c, _)| c.enabled) else {
                     let _ = app
                         .store()
                         .delivery_failed(d.id, "channel removed or turned off", t)
                         .map_err(store_err);
                     continue;
                 };
+                // Not an attempt: the message is sent once the secret is there.
+                let Some(secret) = secret else {
+                    if held.insert(ch.id.clone()) {
+                        warn!("forward: {} is held back: {ENTER_AGAIN}", ch.id);
+                    }
+                    let _ = app.store().delivery_defer(d.id, t + HOLD).map_err(store_err);
+                    continue;
+                };
+                held.remove(&ch.id);
                 let r = rate.entry(ch.id.clone()).or_insert((t / 60, 0));
                 if r.0 != t / 60 {
                     *r = (t / 60, 0);
@@ -145,8 +174,7 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> ForwardHandle {
                     continue;
                 }
                 r.1 += 1;
-                let secret = channel_secret(&app, &ch.id);
-                let result = send(ch, &secret, &d.message, t).await;
+                let result = send(&ch, &secret, &d.message, t).await;
                 let t = now();
                 let res = match result {
                     Ok(()) => {
@@ -168,7 +196,7 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> ForwardHandle {
                 };
                 let _ = res.map_err(store_err);
             }
-            refresh(&app, &h, &cfg.channels);
+            refresh(&app, &h).await;
             let next = app.store().next_delivery_at().ok().flatten();
             let wait = match next {
                 Some(at) => Duration::from_secs((at - now()).clamp(0, IDLE.as_secs() as i64) as u64),
@@ -184,18 +212,34 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> ForwardHandle {
     handle
 }
 
-fn channel_secret(app: &App, id: &str) -> String {
-    app.secret(&secret_name(id))
-        .map(|v| String::from_utf8_lossy(&v).into_owned())
-        .unwrap_or_default()
+/// Stored while the channel waits for its secret: the former one was deleted, the new one is
+/// not stored yet, or could not be (`App::apply_config`). No channel id has a dot, so this is
+/// never the name of a secret.
+pub(crate) fn waiting_name(channel_id: &str) -> String {
+    format!("state.forward.waiting.{channel_id}")
+}
+
+/// Empty: the channel has no secret. None: it waits for it, or it cannot be read.
+fn stored_secret(store: &Store, id: &str) -> Option<String> {
+    match crate::app::read_secret(store, &secret_name(id)) {
+        Ok(Some(v)) if !v.is_empty() => Some(String::from_utf8_lossy(&v).into_owned()),
+        Ok(_) => matches!(store.get_secret(&waiting_name(id)), Ok(None)).then(String::new),
+        Err(_) => None,
+    }
+}
+
+/// A saved channel with its secret, of one configuration. Without the secret (None), nothing
+/// may be sent: see [`stored_secret`].
+pub(crate) async fn access(app: &App, id: &str) -> Option<(Channel, Option<String>)> {
+    app.with_store(|cfg, store| Some((cfg.forward.channel(id)?.clone(), stored_secret(store, id))))
+        .await
 }
 
 /// Sends a test message through a saved channel right away (not queued).
 pub async fn test(app: &App, id: &str) -> Result<(), String> {
-    let cfg = app.config().await.forward;
-    let ch = cfg.channel(id).ok_or_else(|| format!("no channel {id}"))?;
-    let secret = channel_secret(app, id);
-    send(ch, &secret, &Outgoing::test(now()), now())
+    let (ch, secret) = access(app, id).await.ok_or_else(|| format!("no channel {id}"))?;
+    let secret = secret.ok_or(ENTER_AGAIN)?;
+    send(&ch, &secret, &Outgoing::test(now()), now())
         .await
         .map_err(|e| e.message)
 }
@@ -213,10 +257,9 @@ pub async fn test_draft(app: &App, ch: &Channel, typed: Option<String>) -> Resul
         Some(s) if s.contains(['\r', '\n']) || s.len() > 2048 => return Err("invalid secret".into()),
         Some(s) => s,
         None => {
-            let cfg = app.config().await.forward;
             // The stored secret only for the saved destination (F1 rule).
-            match cfg.channel(&ch.id) {
-                Some(saved) if saved.kind == ch.kind => channel_secret(app, &ch.id),
+            match access(app, &ch.id).await {
+                Some((saved, secret)) if saved.kind == ch.kind => secret.ok_or(ENTER_AGAIN)?,
                 _ if ch.kind.secret_required() => {
                     return Err("type the password / token to test this destination".into());
                 }

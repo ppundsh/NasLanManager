@@ -1,19 +1,24 @@
 //! Win32 side of the installer. Runs elevated (manifest `requireAdministrator`).
 //!
 //! Install / update:
-//!  1. stop the service, ask tray programs in this session to exit
-//!  2. create the folder and give it a system-only DACL (the service runs from it)
+//!  1. create or take over the folder with a system-only DACL (the service runs from it), check
+//!     it and hold it (`folder.rs`)
+//!  2. stop the service, ask tray programs in this session to exit
 //!  3. unpack the program files (locked files are renamed to `*.old` first)
 //!  4. copy this program as `uninstall.exe`
 //!  5. create or update the service (auto start, LocalSystem, restart on failure), start it
 //!  6. Start-menu shortcut (all users) with the toast AppUserModelID, HKLM Run entry for the
 //!     tray program, "Installed apps" entry
 //!
+//! If a step after 2 fails, a service that was running is started again; also if it stops only
+//! just after the wait in step 2 ran out.
+//!
 //! Uninstall reverses it; the data folder (%ProgramData%\NasLanManager: history, settings,
 //! database key) is kept unless the user agrees or `--purge-data` is given.
 //! TODO(M2): once the service creates network objects (firewall rules, NetNat), uninstall must
 //! ask it to remove them first (`nlm-service --cleanup-network`), never by name guessing here.
 
+use crate::folder;
 use crate::payload;
 use crate::plan::{self, tr, Args, Lang, Mode, RegValue};
 use std::ffi::c_void;
@@ -21,15 +26,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SERVICE_DOES_NOT_EXIST, HLOCAL, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, LPARAM, WPARAM,
+};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
-use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
-};
-use windows::Win32::Security::{
-    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -47,7 +47,7 @@ use windows::Win32::System::Services::{
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
     SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
     SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_STATUS, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
@@ -95,8 +95,11 @@ fn message(text: &str, title: &str, style: MESSAGEBOX_STYLE) -> bool {
 }
 
 pub fn main() -> i32 {
-    // SAFETY: process-wide settings at startup. Only System32 is searched for DLLs, so a DLL
-    // planted next to the downloaded installer cannot be loaded.
+    // Covers only DLLs loaded from here on (LoadLibrary, COM). The imported ones were loaded
+    // before main, from System32 because of the linker flag in .cargo/config.toml. That flag
+    // does not cover an imported function a system DLL forwards to another DLL;
+    // scripts/build-installer.ps1 refuses an installer that imports one.
+    // SAFETY: process-wide settings at startup.
     unsafe {
         let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
@@ -231,76 +234,6 @@ fn today() -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Folder permissions
-
-/// Creates `dir` with the install folder's ACL already on it (in the creating call, so there
-/// is no moment where another account could put something in, M1). Fails if it exists.
-fn create_protected_dir(dir: &Path) -> Result<(), String> {
-    use windows::Win32::Security::SECURITY_ATTRIBUTES;
-    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
-    // SAFETY: the descriptor is allocated by Windows, used only during the call, then freed.
-    unsafe {
-        let mut sd = PSECURITY_DESCRIPTOR::default();
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            &HSTRING::from(plan::INSTALL_DIR_SDDL),
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
-        .map_err(|e| format!("SDDL: {e}"))?;
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0,
-            bInheritHandle: false.into(),
-        };
-        let r =
-            CreateDirectoryW(&HSTRING::from(dir.as_os_str()), Some(&sa)).map_err(|e| format!("{}: {e}", dir.display()));
-        let _ = LocalFree(Some(HLOCAL(sd.0)));
-        r
-    }
-}
-
-fn protect_dir(dir: &Path) -> Result<(), String> {
-    // SAFETY: the descriptor is allocated by Windows and freed with LocalFree; the DACL pointer
-    // points into it and is only used before that.
-    unsafe {
-        let mut sd = PSECURITY_DESCRIPTOR::default();
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            &HSTRING::from(plan::INSTALL_DIR_SDDL),
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
-        .map_err(|e| format!("SDDL: {e}"))?;
-        let mut present = false.into();
-        let mut defaulted = false.into();
-        let mut dacl: *mut ACL = std::ptr::null_mut();
-        let mut owner = PSID::default();
-        let mut owner_defaulted = false.into();
-        let r = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted)
-            .and_then(|_| GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_defaulted))
-            .map_err(|e| format!("DACL: {e}"))
-            .and_then(|_| {
-                // The owner too: a folder a user created (--dir) would otherwise stay theirs,
-                // and an owner can always rewrite the ACL.
-                SetNamedSecurityInfoW(
-                    &HSTRING::from(dir.as_os_str()),
-                    SE_FILE_OBJECT,
-                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    Some(owner),
-                    None,
-                    Some(dacl),
-                    None,
-                )
-                .ok()
-                .map_err(|e| format!("{}: {e}", dir.display()))
-            });
-        let _ = LocalFree(Some(HLOCAL(sd.0)));
-        r
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 // Service
 
 struct Handle(SC_HANDLE);
@@ -331,13 +264,14 @@ fn open_service(scm: &Handle) -> Result<Option<Handle>, String> {
     }
 }
 
-fn stop_service(svc: &Handle) -> Result<(), String> {
+/// True if it was running (false: already stopped).
+fn stop_service(svc: &Handle) -> Result<bool, String> {
     let mut st = SERVICE_STATUS::default();
     // SAFETY: valid handle and out pointer.
     unsafe {
         QueryServiceStatus(svc.0, &mut st).map_err(|e| format!("query service: {e}"))?;
         if st.dwCurrentState == SERVICE_STOPPED {
-            return Ok(());
+            return Ok(false);
         }
         let _ = ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st);
         // The service finishes a running network change before it stops (up to 60 s).
@@ -345,11 +279,22 @@ fn stop_service(svc: &Handle) -> Result<(), String> {
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(250));
             if QueryServiceStatus(svc.0, &mut st).is_ok() && st.dwCurrentState == SERVICE_STOPPED {
-                return Ok(());
+                return Ok(true);
             }
         }
     }
     Err("the service did not stop within 90 s".into())
+}
+
+/// Where the service is after `stop_service` failed.
+fn state_after_stop(svc: &Handle) -> plan::AfterStop {
+    let mut st = SERVICE_STATUS::default();
+    // SAFETY: valid handle and out pointer.
+    match unsafe { QueryServiceStatus(svc.0, &mut st) } {
+        Ok(()) if st.dwCurrentState == SERVICE_STOPPED => plan::AfterStop::Stopped,
+        Ok(()) if st.dwCurrentState == SERVICE_RUNNING => plan::AfterStop::Running,
+        _ => plan::AfterStop::Stopping,
+    }
 }
 
 fn configure_service(svc: &Handle) -> Result<(), String> {
@@ -454,6 +399,18 @@ fn install_service(exe: &Path, log: &mut Log, l: Lang) -> Result<(), String> {
     Ok(())
 }
 
+/// Starts the service as it is registered, after a failed update.
+fn start_existing_service() -> Result<(), String> {
+    let Some(svc) = open_service(&scm()?)? else {
+        return Err("no service".into());
+    };
+    // SAFETY: valid handle, no arguments.
+    match unsafe { StartServiceW(svc.0, None) } {
+        Err(e) if e.code() != ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 fn remove_service(log: &mut Log, l: Lang) -> Result<(), String> {
     let scm = scm()?;
     let Some(svc) = open_service(&scm)? else { return Ok(()) };
@@ -529,7 +486,10 @@ fn replace_file(dest: &Path, data: &[u8]) -> Result<(), String> {
         std::fs::rename(dest, &old).map_err(|e| format!("{}: {e}", dest.display()))?;
         delete_on_reboot(&old);
     }
-    std::fs::write(dest, data).map_err(|e| format!("{}: {e}", dest.display()))
+    // Only ever a new file: an existing one or a link is not written through.
+    std::fs::File::create_new(dest)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, data))
+        .map_err(|e| format!("{}: {e}", dest.display()))
 }
 
 fn create_shortcut(lnk: &Path, target: &Path, dir: &Path) -> Result<(), String> {
@@ -609,12 +569,11 @@ fn install(args: &Args, l: Lang, update: Option<Option<u32>>) -> i32 {
         }
     };
     let dir = args.dir.clone().unwrap_or_else(default_dir);
-    let entries: Option<Vec<String>> = std::fs::read_dir(&dir).ok().map(|rd| {
-        rd.flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect()
-    });
-    if let Some(why) = plan::check_dir(&dir, entries.as_deref()) {
+    let refused = match plan::read_existing(&dir) {
+        Ok(existing) => plan::check_dir(&dir, existing.as_ref()).map(str::to_string),
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(why) = refused {
         let text = format!("{}: {why}", dir.display());
         eprintln!("{text}");
         if !args.quiet {
@@ -677,25 +636,61 @@ fn install(args: &Args, l: Lang, update: Option<Option<u32>>) -> i32 {
     }
 }
 
-fn do_install(dir: &Path, files: &[payload::Entry], log: &mut Log, l: Lang) -> Result<(), String> {
-    // 1. Stop what runs from the folder.
-    if let Some(svc) = open_service(&scm()?)? {
-        stop_service(&svc)?;
-        log.step(tr(l, "已停止服務", "Service stopped"));
+/// Creates or takes over the install folder and holds it. Before the service is stopped: a
+/// refusal here leaves an existing installation running.
+fn prepare_dir(dir: &Path, l: Lang) -> Result<folder::Held, String> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    if close_tray_programs() > 0 {
-        log.step(tr(l, "已關閉系統匣程式", "Tray program closed"));
-    }
+    let registered = read_sz(HKEY_LOCAL_MACHINE, plan::UNINSTALL_KEY, "InstallLocation")
+        .is_some_and(|d| plan::same_folder(Path::new(&d), dir));
+    folder::take(dir, registered, plan::INSTALL_DIR_SDDL).map_err(|r| {
+        let mut text = tr(
+            l,
+            "無法使用安裝資料夾，未寫入任何檔案。",
+            "The install folder cannot be used. No files were written.",
+        )
+        .to_string();
+        if r.changed {
+            text.push_str(tr(
+                l,
+                "資料夾的權限可能已變更。",
+                " Its permissions may have been changed.",
+            ));
+        }
+        format!("{text}\n{}", r.why)
+    })
+}
 
-    // 2. Folder with system-only write access.
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    protect_dir(dir)?;
-    remove_old_files(dir);
+fn do_install(dir: &Path, files: &[payload::Entry], log: &mut Log, l: Lang) -> Result<(), String> {
+    // 1. Folder with system-only write access. Held until everything is in place, so it cannot
+    // be exchanged meanwhile.
+    let held = prepare_dir(dir, l)?;
+    let dir = held.path();
     log.step(format!(
         "{}{}",
         tr(l, "安裝資料夾：", "Install folder: "),
         dir.display()
     ));
+
+    // 2. Stop what runs from the folder.
+    let mut was_running = false;
+    if let Some(svc) = open_service(&scm()?)? {
+        was_running =
+            stop_service(&svc).map_err(|e| plan::stop_failed(&e, state_after_stop(&svc), start_existing_service, l))?;
+        log.step(tr(l, "已停止服務", "Service stopped"));
+    }
+    let done = replace_installation(dir, files, log, l);
+    plan::or_start_again(done, was_running, start_existing_service)
+        .map_err(|(e, started)| plan::update_failed(&e, started, l))
+}
+
+/// Steps 2 (tray programs) to 6, with the service stopped.
+fn replace_installation(dir: &Path, files: &[payload::Entry], log: &mut Log, l: Lang) -> Result<(), String> {
+    if close_tray_programs() > 0 {
+        log.step(tr(l, "已關閉系統匣程式", "Tray program closed"));
+    }
+    remove_old_files(dir);
 
     // 3–4. Program files and the uninstaller.
     let mut bytes = 0u64;
@@ -772,7 +767,7 @@ fn uninstall(args: &Args, l: Lang, from_temp: bool, purge: bool) -> i32 {
             .unwrap_or_else(std::env::temp_dir);
         let tmp = base.join(format!("nlm-uninstall-{}-{nonce:x}", std::process::id()));
         let copy = tmp.join("nlm-uninstall.exe");
-        if create_protected_dir(&tmp).is_ok() && std::fs::copy(&me, &copy).is_ok() {
+        if folder::create_protected(&tmp, plan::INSTALL_DIR_SDDL).is_ok() && std::fs::copy(&me, &copy).is_ok() {
             let mut cmd = Command::new(&copy);
             cmd.arg("--uninstall").arg("--from-temp").arg("--dir").arg(&dir);
             if args.quiet {

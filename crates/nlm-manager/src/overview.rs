@@ -11,7 +11,7 @@ use crate::ui::{Page, ServiceView};
 use nlm_core::config::NetworkMode;
 use nlm_core::nas::{human_bytes, NasLink};
 use nlm_core::net::DhcpState;
-use nlm_core::ups::UpsLink;
+use nlm_core::ups::{CountdownReason, UpsLink};
 use nlm_fluent::frame::{Font, Measure};
 use nlm_fluent::metrics::{self as m, scale};
 use nlm_fluent::Rect;
@@ -590,23 +590,60 @@ impl OverviewPage {
             ),
         ];
         Self::rows(v, rx, y + s(28), rw, s(90), &rows, dpi);
+        // Where the countdown line ends: a narrow card's chart starts below it.
+        let mut note_bottom = r.y;
         if let Some(c) = st.countdown {
-            v.push(El::Text(
-                Rect::new(x, y + block_h, if wide { left_w } else { r.w - 2 * pad }, s(20)),
-                match l {
-                    Lang::Zh => format!("電量不足：{} 秒後關機（到 UPS 頁取消）", c.remaining_secs),
-                    Lang::En => format!(
-                        "Battery low: shutting down in {} s (cancel on the UPS page)",
-                        c.remaining_secs
-                    ),
-                    Lang::Ja => format!(
-                        "残量低下：{} 秒後にシャットダウン（UPS ページで中止）",
-                        c.remaining_secs
-                    ),
-                },
-                Font::BodyStrong,
-                Tone::Err,
-            ));
+            let text = |secs: u64| {
+                use nlm_core::ups::StopAction::{Hibernate, Shutdown, Sleep};
+                let action = match l {
+                    Lang::Zh => match c.action {
+                        Shutdown => "關機",
+                        Hibernate => "休眠",
+                        Sleep => "睡眠",
+                    },
+                    Lang::En => match c.action {
+                        Shutdown => "shutting down",
+                        Hibernate => "hibernating",
+                        Sleep => "going to sleep",
+                    },
+                    Lang::Ja => match c.action {
+                        Shutdown => "シャットダウン",
+                        Hibernate => "休止状態",
+                        Sleep => "スリープ",
+                    },
+                };
+                match (c.reason, l) {
+                    (CountdownReason::LowBattery, Lang::Zh) => {
+                        format!("電量不足：{secs} 秒後{action}（到 UPS 頁取消）")
+                    }
+                    (CountdownReason::LowBattery, Lang::En) => {
+                        format!("Battery low: {action} in {secs} s (cancel on the UPS page)")
+                    }
+                    (CountdownReason::LowBattery, Lang::Ja) => {
+                        format!("残量低下：{secs} 秒後に{action}（UPS ページで中止）")
+                    }
+                    (CountdownReason::LinkLost, Lang::Zh) => {
+                        format!("停電期間失去 UPS 連線：{secs} 秒後{action}（到 UPS 頁取消）")
+                    }
+                    (CountdownReason::LinkLost, Lang::En) => {
+                        format!("UPS connection lost during a power cut: {action} in {secs} s (cancel on the UPS page)")
+                    }
+                    (CountdownReason::LinkLost, Lang::Ja) => {
+                        format!("停電中に UPS との接続が失われました：{secs} 秒後に{action}（UPS ページで中止）")
+                    }
+                }
+            };
+            let tw = if wide { left_w } else { r.w - 2 * pad };
+            // Sized for the longest countdown, so the chart does not move while it counts.
+            let lines = crate::ups::line_count(ms, &text(crate::ups::MAX_COUNTDOWN), Font::BodyStrong, tw);
+            let text = text(c.remaining_secs);
+            let line = Rect::new(x, y + block_h, tw, lines * s(18) + s(2));
+            v.push(if lines > 1 {
+                El::Para(line, text, Font::BodyStrong, Tone::Err)
+            } else {
+                El::Text(line, text, Font::BodyStrong, Tone::Err)
+            });
+            note_bottom = line.bottom();
         }
         // The last 24 hours.
         let hist = d.map(|d| d.ups_history.as_slice()).unwrap_or(&[]);
@@ -619,7 +656,8 @@ impl OverviewPage {
                 r.bottom() - s(34) - (r.y + s(50)),
             )
         } else {
-            Rect::new(x, r.y + s(184), r.w - 2 * pad, r.bottom() - s(34) - (r.y + s(184)))
+            let top = (r.y + s(184)).max(note_bottom + s(4));
+            Rect::new(x, top, r.w - 2 * pad, r.bottom() - s(34) - top)
         };
         if hist.len() >= 2 && area.h > s(30) {
             let t1 = now();
@@ -780,6 +818,147 @@ mod tests {
     use nlm_core::ups::{UpsStatus, UpsValues};
     use nlm_fluent::frame::{ApproxMeasure, Frame};
     use nlm_fluent::theme::Theme;
+
+    /// The UPS card's countdown line says why it counts, wraps inside the card and stays
+    /// clear of the chart.
+    #[test]
+    fn countdown_line_names_the_reason() {
+        use nlm_core::ups::CountdownReason::{LinkLost, LowBattery};
+        let m = ApproxMeasure { dpi: 96 };
+        for (lang, reason, want) in [
+            (Lang::Zh, LowBattery, "電量不足：30 秒後關機（到 UPS 頁取消）"),
+            (
+                Lang::En,
+                LowBattery,
+                "Battery low: shutting down in 30 s (cancel on the UPS page)",
+            ),
+            (
+                Lang::Ja,
+                LowBattery,
+                "残量低下：30 秒後にシャットダウン（UPS ページで中止）",
+            ),
+            (
+                Lang::Zh,
+                LinkLost,
+                "停電期間失去 UPS 連線：30 秒後關機（到 UPS 頁取消）",
+            ),
+            (
+                Lang::En,
+                LinkLost,
+                "UPS connection lost during a power cut: shutting down in 30 s (cancel on the UPS page)",
+            ),
+            (
+                Lang::Ja,
+                LinkLost,
+                "停電中に UPS との接続が失われました：30 秒後にシャットダウン（UPS ページで中止）",
+            ),
+        ] {
+            let mut p = OverviewPage::new(lang);
+            p.connected = true;
+            p.apply(&UiEvent::Overview(Box::new(OverviewData {
+                ups: Some(UpsStatus {
+                    link: UpsLink::Connected,
+                    countdown: Some(nlm_core::ups::Countdown {
+                        action: nlm_core::ups::StopAction::Shutdown,
+                        remaining_secs: 30,
+                        reason,
+                        remaining_ms: 30_000,
+                    }),
+                    ..Default::default()
+                }),
+                ups_history: (0..10)
+                    .map(|i| nlm_core::ups::UpsSample {
+                        ts: now() - 3600 + i * 300,
+                        charge: Some(90.0),
+                        status: "OB".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })));
+            for width in [420, 945] {
+                let (els, _) = p.build(Rect::new(195, 0, width, 700), 96, &m);
+                let (r, font) = els
+                    .iter()
+                    .find_map(|e| match e {
+                        El::Text(r, t, font, _) | El::Para(r, t, font, _) if t == want => Some((*r, *font)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{want}"));
+                let lines = crate::ups::line_count(&m, &want.replace("30", "3600"), font, r.w);
+                let bottom = r.y + lines * 18;
+                let card = els
+                    .iter()
+                    .find_map(|e| match e {
+                        El::Card(c) if c.contains(r.x, r.y) => Some(*c),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(card.bottom() >= bottom, "{want} at {width}");
+                let chart = els
+                    .iter()
+                    .find_map(|e| match e {
+                        El::Probe(probe) => Some(probe.area),
+                        _ => None,
+                    })
+                    .expect("a chart");
+                let below = chart.y >= bottom;
+                let beside = chart.x >= r.right();
+                assert!(below || beside, "{want} under the chart at {width}");
+                assert_eq!(
+                    lines > 1,
+                    els.iter().any(|e| matches!(e, El::Para(_, t, ..) if t == want)),
+                    "{want} wraps at {width}"
+                );
+            }
+        }
+    }
+
+    /// The countdown line names the action that will run, for both reasons.
+    #[test]
+    fn countdown_line_names_the_action() {
+        use nlm_core::ups::CountdownReason::{LinkLost, LowBattery};
+        use nlm_core::ups::StopAction::{Hibernate, Shutdown, Sleep};
+        let m = ApproxMeasure { dpi: 96 };
+        let words = |lang, action| match (lang, action) {
+            (Lang::Zh, Shutdown) => "秒後關機",
+            (Lang::Zh, Hibernate) => "秒後休眠",
+            (Lang::Zh, Sleep) => "秒後睡眠",
+            (Lang::En, Shutdown) => "shutting down in",
+            (Lang::En, Hibernate) => "hibernating in",
+            (Lang::En, Sleep) => "going to sleep in",
+            (Lang::Ja, Shutdown) => "秒後にシャットダウン（",
+            (Lang::Ja, Hibernate) => "秒後に休止状態（",
+            (Lang::Ja, Sleep) => "秒後にスリープ（",
+        };
+        for lang in [Lang::Zh, Lang::En, Lang::Ja] {
+            for reason in [LowBattery, LinkLost] {
+                for action in [Shutdown, Hibernate, Sleep] {
+                    let mut p = OverviewPage::new(lang);
+                    p.connected = true;
+                    p.apply(&UiEvent::Overview(Box::new(OverviewData {
+                        ups: Some(UpsStatus {
+                            countdown: Some(nlm_core::ups::Countdown {
+                                action,
+                                remaining_secs: 30,
+                                reason,
+                                remaining_ms: 30_000,
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })));
+                    let (els, _) = p.build(Rect::new(195, 0, 945, 700), 96, &m);
+                    let want = words(lang, action);
+                    assert!(
+                        els.iter()
+                            .any(|e| matches!(e, El::Text(_, t, ..) | El::Para(_, t, ..) if t.contains(want))),
+                        "{want}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn cards_rings_and_navigation() {

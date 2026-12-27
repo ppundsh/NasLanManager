@@ -33,6 +33,8 @@ pub enum Font {
     Action,
     /// Subtitles and status: 12 px.
     Caption,
+    /// The shutdown countdown's seconds: 56 px semibold.
+    Display,
     /// Segoe Fluent Icons at the given design-pixel size.
     Icon(u8),
 }
@@ -46,6 +48,7 @@ impl Font {
             "Segoe UI Variable Text"
         };
         match self {
+            Font::Display => (42.0, 600, ui),
             Font::Hero => (16.5, 600, ui),
             Font::Section | Font::WindowTitle => (14.25, 600, ui),
             Font::CardTitle => (11.25, 600, ui),
@@ -500,6 +503,14 @@ impl Measure for ApproxMeasure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The countdown's seconds: 56 px semibold (42 pt at 96 DPI).
+    #[test]
+    fn display_font_is_56_px_semibold() {
+        let (pt, weight, _) = Font::Display.spec();
+        assert_eq!((pt, weight), (42.0, 600));
+        assert_eq!(crate::metrics::font_height(pt, 96), -56);
+    }
 
     #[test]
     fn fade_scales_every_opacity() {

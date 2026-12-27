@@ -5,6 +5,7 @@ use crate::{Result, Store, StoreError};
 use nlm_core::config::RetentionPolicy;
 use nlm_core::notification::{
     Counts, Folder, InsertOutcome, NewNotification, Notification, Query, RetentionReport, Severity, Source,
+    MAX_KEY_BYTES,
 };
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, OptionalExtension, Row};
@@ -65,13 +66,15 @@ fn row_to_notification(r: &Row<'_>) -> rusqlite::Result<std::result::Result<Noti
         severity: Severity::from_i64(r.get(4)?),
         title: r.get(5)?,
         body: r.get(6)?,
+        body_cut: false,
         tags: serde_json::from_str(&tags).unwrap_or_default(),
         folder: Folder::from_i64(r.get(8)?),
         read: r.get::<_, i64>(9)? != 0,
         pinned: r.get::<_, i64>(10)? != 0,
         read_at: r.get(11)?,
         archived_at: r.get(12)?,
-        dedupe_key: r.get(13)?,
+        // Stored by an older version without a limit; nothing outside needs such a key.
+        dedupe_key: r.get::<_, Option<String>>(13)?.filter(|k| k.len() <= MAX_KEY_BYTES),
     }))
 }
 

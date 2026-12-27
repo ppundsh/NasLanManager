@@ -1,14 +1,18 @@
-# release.config.psd1 — the only project-specific values of the shared release standard
-# (same as CBXShell-RS). Scripts that read it:
-#   scripts\release-manifest.ps1
+﻿# dev-standards-template: release.config.psd1 v1
+# Project settings of the release tools and of scripts/release-manifest.ps1.
+# Repo and ApprovalNamespace must equal nlm_core::update::REPO and update_core::APPROVAL_NAMESPACE.
 @{
-    # GitHub owner/repo that hosts the releases (must match nlm_core::update::REPO)
     Repo              = 'ppundsh/NasLanManager'
-    # Installer built into dist\ and attached to every release; {version} is replaced
-    Asset             = 'NasLanManager-Setup-{version}-x64.exe'
-    # First line of the approval statement; must equal nlm_core::update_core::APPROVAL_NAMESPACE
+    AppName           = 'NasLanManager'
+    Description       = 'Windows 11 companion for a directly-cabled NAS, in pure Rust: DHCP/WinNAT for the link, an alert inbox for SMTP, Syslog, SNMP v1/v2c/v3 and webhooks with rule-based forwarding (Gmail, Telegram, Discord, ntfy…), QNAP disk/volume status, and UPS (NUT) monitoring with safe shutdown. Native Fluent UI, no WebView.'
+    Topics            = @(
+        'dhcp', 'fluent-design', 'nas', 'notifications', 'nut', 'qnap', 'rust', 'smtp', 'snmp', 'syslog', 'ups',
+        'win32', 'windows', 'windows-11'
+    )
+    Type              = 'A'
+    AssetBase         = 'naslanmanager'
     ApprovalNamespace = 'naslanmanager-release'
-    # Where the version lives, and a regex whose first group captures it
-    VersionFile       = 'Cargo.toml'
-    VersionRegex      = '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"'
+    VersionFiles      = @(
+        @{ Path = 'Cargo.toml'; Regex = '(?m)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"' }
+    )
 }

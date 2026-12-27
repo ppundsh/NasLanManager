@@ -111,6 +111,10 @@ impl App for Center {
         self.cc.mouse_leave()
     }
 
+    fn capture_lost(&mut self) -> bool {
+        self.cc.capture_lost()
+    }
+
     fn right_click(&mut self, x: i32, y: i32, e: &EventCx) -> bool {
         let r = self.cc.right_click(x, y, &cx(e));
         self.flush();
@@ -228,5 +232,31 @@ pub fn status_changed() {
     let h = WINDOW.load(Ordering::Acquire);
     if h != 0 {
         win::wake(h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window's notice of a lost capture reaches the control center.
+    #[test]
+    fn a_lost_capture_reaches_the_control_center() {
+        let measure = nlm_fluent::frame::ApproxMeasure { dpi: 96 };
+        let e = EventCx {
+            dpi: 96,
+            shift: false,
+            w: 1140,
+            h: 860,
+            measure: &measure,
+            now: Instant::now(),
+        };
+        let mut center = Center {
+            cc: ControlCenter::new(Lang::Zh, ServiceView::default(), 0),
+        };
+        assert!(!center.capture_lost(), "nothing held");
+        assert!(center.mouse_down(60, 48 + 44 + 10, &e));
+        assert!(center.capture_lost());
+        assert!(!center.capture_lost(), "let go");
     }
 }

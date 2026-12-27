@@ -5,7 +5,7 @@
 //! SNMPv3 traps with the user-based security model ([`nlm_core::usm`]): the user name and the
 //! configured security level must match, the digest is checked with keys localized to the
 //! sender's engine, and replays are refused (time window per engine, plus recently seen
-//! digests). v3 informs need this receiver as authoritative engine and are refused.
+//! digests). v3 informs use this receiver's own engine and are answered.
 
 use crate::access::{Guard, Policy as Access, Verdict};
 use crate::app::App;

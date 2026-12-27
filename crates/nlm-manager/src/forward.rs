@@ -3,7 +3,10 @@
 //! (like the other pages). Test messages go through the saved channel. Platform-neutral; the
 //! layout is built once per frame as a list of elements that painting and hit-testing share.
 
-use crate::bridge::{ConfigChange, ForwardView, UiCommand, UiEvent};
+use crate::bridge::{Asked, ConfigChange, ForwardView, Operation, Origin, UiCommand, UiEvent};
+use crate::form::{
+    message_row, operation_failed_text, read_failed_text, reveal_alpha, Failure, MessageRow, Notice, Reading,
+};
 use crate::text::{tr, Lang};
 use nlm_core::config::SmtpSecurity;
 use nlm_core::forward::{Actions, Channel, ChannelKind, ChannelStatus, ForwardConfig, Hours, Match, Rule};
@@ -59,6 +62,8 @@ const LEVELS: [Severity; 6] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FwdHit {
+    /// Read the settings again (after a failed read).
+    Reload,
     Area,
     Scrollbar,
     AddChannel,
@@ -135,6 +140,8 @@ enum Tone {
 enum El {
     Card(Rect),
     Text(Rect, String, Font, Tone),
+    /// Wrapped text (several lines).
+    Para(Rect, String, Font, Tone),
     Label(Rect, String),
     Button(Rect, FwdHit, String, bool, bool),
     /// Borderless button (a card's 測試 / 編輯 / 刪除): fill only when pointed at.
@@ -149,6 +156,10 @@ enum El {
     Segments(Rect, Vec<(Rect, FwdHit, String, bool)>),
     Toggle(Rect, FwdHit, bool, bool),
     Input(Rect, Field, &'static str),
+    /// The start of a message line on its way in or out: (what is seen of it, opacity).
+    Reveal(Rect, f32),
+    /// Its end.
+    RevealEnd,
     /// The channel editor's box (above the darkened page).
     Dialog(Rect),
     /// A drop-down's button (rect, hit, current value, open).
@@ -162,6 +173,7 @@ impl El {
         match self {
             El::Card(r)
             | El::Text(r, ..)
+            | El::Para(r, ..)
             | El::Label(r, _)
             | El::Button(r, ..)
             | El::Subtle(r, ..)
@@ -170,13 +182,59 @@ impl El {
             | El::Toggle(r, ..)
             | El::Input(r, ..)
             | El::Trigger(r, ..)
+            | El::Reveal(r, _)
             | El::Dialog(r) => r.y += dy,
             El::Segments(r, segs) => {
                 r.y += dy;
                 segs.iter_mut().for_each(|g| g.0.y += dy);
             }
-            El::Menu(..) => {}
+            El::RevealEnd | El::Menu(..) => {}
         }
+    }
+}
+
+/// The line of `notice` saying `text`, as far as it has come, with a button (hit, label,
+/// enabled); returns the y below. The text begins `lead` under `y`. On its way out the button
+/// does nothing.
+#[allow(clippy::too_many_arguments)]
+fn notice_row(
+    v: &mut Vec<El>,
+    (x, y, cw): (i32, i32, i32),
+    lead: i32,
+    notice: &Notice,
+    text: String,
+    button: Option<(FwdHit, &str, bool)>,
+    now: std::time::Instant,
+    (dpi, measure): (u32, &dyn Measure),
+) -> i32 {
+    let Some(t) = notice.shown(now) else { return y };
+    // `message_row` leaves 8 above its text.
+    let row = message_row(
+        x,
+        y + lead - scale(8, dpi),
+        cw,
+        &text,
+        button.map(|b| b.1),
+        dpi,
+        measure,
+    );
+    let (row, clip) = row.reveal((x, y, cw), t);
+    v.push(El::Reveal(clip, reveal_alpha(t)));
+    v.push(message_text(&row, text));
+    if let Some((hit, label, enabled)) = button {
+        let enabled = enabled && notice.why().is_some();
+        v.push(El::Subtle(row.button, hit, label.into(), enabled));
+    }
+    v.push(El::RevealEnd);
+    row.bottom
+}
+
+/// The text of a [`MessageRow`], in the colour of errors.
+fn message_text(row: &MessageRow, text: String) -> El {
+    if row.lines > 1 {
+        El::Para(row.text, text, Font::Caption, Tone::Err)
+    } else {
+        El::Text(row.text, text, Font::Caption, Tone::Err)
     }
 }
 
@@ -203,6 +261,10 @@ pub struct ForwardPage {
     scroll: i32,
     grab: Option<i32>,
     busy: bool,
+    /// Reading the settings: what saves them waits for it.
+    reading: Reading,
+    /// The last failure of an operation asked for here.
+    failure: Failure,
     result: Option<Result<Vec<String>, String>>,
     tests: HashMap<String, TestState>,
     pub connected: bool,
@@ -325,12 +387,19 @@ fn segments(x: i32, y: i32, items: &[(FwdHit, String, bool)], dpi: u32, measure:
 }
 
 impl ForwardPage {
-    /// A drop-down chevron, a switch, a pill or a hover fade is still moving.
+    /// The time to lay out and paint at.
+    fn now(&self) -> std::time::Instant {
+        self.clock.unwrap_or_else(std::time::Instant::now)
+    }
+
+    /// A drop-down chevron, a switch, a pill, a hover fade or a message line is still moving.
     pub fn animating(&self, now: std::time::Instant) -> bool {
         self.chevrons.animating(now)
             || self.toggles.animating(now)
             || self.springs.animating(now)
             || self.hovers.animating(now)
+            || self.reading.notice.animating(now)
+            || self.failure.notice.animating(now)
     }
 
     pub fn new(lang: Lang) -> Self {
@@ -351,6 +420,8 @@ impl ForwardPage {
             scroll: 0,
             grab: None,
             busy: false,
+            reading: Reading::default(),
+            failure: Failure::default(),
             result: None,
             tests: HashMap::new(),
             connected: false,
@@ -360,6 +431,8 @@ impl ForwardPage {
     }
 
     pub fn load(&mut self) {
+        self.reading.ask();
+        self.failure.ask();
         self.commands.push(UiCommand::LoadForward);
     }
 
@@ -405,6 +478,8 @@ impl ForwardPage {
                     self.secrets.clear();
                 }
                 self.saved = Some(*v);
+                self.reading.done(self.now());
+                self.failure.read(self.now());
             }
             UiEvent::ForwardStatus(st) => {
                 if let Some(s) = &mut self.saved {
@@ -434,7 +509,7 @@ impl ForwardPage {
             UiEvent::ChannelTested(id, r) => {
                 self.tests.insert(id, TestState::Done(r));
             }
-            UiEvent::NetworkApplied(r) if self.busy => {
+            UiEvent::NetworkApplied(o, r) if o == Origin::Forward && self.busy => {
                 self.busy = false;
                 if r.is_ok() {
                     self.secrets.clear();
@@ -442,10 +517,10 @@ impl ForwardPage {
                 self.result = Some(r);
                 self.load();
             }
-            UiEvent::Error(e) if self.busy => {
-                self.busy = false;
-                self.result = Some(Err(e));
-            }
+            UiEvent::Operated(Origin::Forward, r) => self.failure.answered(r, self.now()),
+            // Only what this page shows ends with an error: reading its settings. A save and
+            // the rest have an answer of their own on every path (this never ends them).
+            UiEvent::Error(Asked::Forward, e) => self.reading.fail(&e, self.now()),
             _ => {}
         }
     }
@@ -743,10 +818,32 @@ impl ForwardPage {
             _ => None,
         };
         let free = on && self.editing == Editing::None;
+        let now = self.now();
+        let notice = &self.reading.notice;
+        let text = read_failed_text(l, notice.last());
+        let again = self.connected && self.reading.can_retry();
+        let button = (FwdHit::Reload, tr(l, "重新讀取", "Read again"), again);
+        y = notice_row(
+            &mut v,
+            (x, y, cw),
+            s(8),
+            notice,
+            text,
+            Some(button),
+            now,
+            (dpi, measure),
+        );
+        y += notice.part(s(m::CARD_GAP), now);
+        if self.reading.error().is_some() && self.saved.is_none() {
+            return (v, y + s(16));
+        }
         // The page itself (an editor, when open, is a dialog above it: see `dialog`).
         {
             {
-                let on = free;
+                // A failed read: nothing changes or applies the draft. Tests, "revert" and
+                // "retry" save no settings.
+                let usable = free;
+                let on = free && self.reading.error().is_none();
                 // ---- where notifications come from (the receivers' state)
                 if let Some(rx) = self.saved.as_ref().map(|s| &s.receivers) {
                     use nlm_core::smtp::SmtpState;
@@ -879,13 +976,12 @@ impl ForwardPage {
                     ] {
                         let w = crate::form::flat_w(measure, label, dpi);
                         bx -= w;
-                        let enabled = on
-                            && match hit {
-                                FwdHit::ChannelTest(_) => {
-                                    self.testable(i) && self.tests.get(&c.id) != Some(&TestState::Busy)
-                                }
-                                _ => true,
-                            };
+                        let enabled = match hit {
+                            FwdHit::ChannelTest(_) => {
+                                usable && self.testable(i) && self.tests.get(&c.id) != Some(&TestState::Busy)
+                            }
+                            _ => on,
+                        };
                         buttons.push(El::Subtle(
                             Rect::new(bx, cy - s(m::FLAT_BUTTON_H) / 2, w, s(m::FLAT_BUTTON_H)),
                             hit,
@@ -999,7 +1095,7 @@ impl ForwardPage {
                 v.push(El::Button(a, FwdHit::Apply, apply.into(), true, on && dirty));
                 let revert = tr(l, "還原", "Revert");
                 let rv = Rect::new(a.right() + s(8), y, bw(revert).max(s(120)), bh);
-                v.push(El::Button(rv, FwdHit::Revert, revert.into(), false, on && dirty));
+                v.push(El::Button(rv, FwdHit::Revert, revert.into(), false, usable && dirty));
                 let failed: u64 = self
                     .saved
                     .as_ref()
@@ -1012,7 +1108,7 @@ impl ForwardPage {
                         FwdHit::RetryFailed,
                         retry.into(),
                         false,
-                        on,
+                        usable,
                     ));
                 }
                 y = a.bottom() + s(8);
@@ -1036,6 +1132,10 @@ impl ForwardPage {
                 };
                 v.push(El::Text(Rect::new(x, y, cw, s(20)), note, Font::Caption, tone));
                 y += s(24);
+                let notice = &self.failure.notice;
+                let text = operation_failed_text(l, notice.last());
+                y = notice_row(&mut v, (x, y, cw), 0, notice, text, None, now, (dpi, measure));
+                y += notice.part(s(4), now);
             }
         }
         (v, y + s(16))
@@ -1846,6 +1946,16 @@ impl ForwardPage {
         self.grab = None;
     }
 
+    /// The pointer was taken away: the thumb is let go. Returns whether it was held.
+    pub fn cancel(&mut self) -> bool {
+        self.grab.take().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn dragging(&self) -> bool {
+        self.grab.is_some()
+    }
+
     /// A channel or rule dialog is open.
     pub fn has_dialog(&self) -> bool {
         self.editing != Editing::None
@@ -1951,7 +2061,18 @@ impl ForwardPage {
                     .unwrap_or(FwdHit::LevelMenu),
             );
         }
-        for e in els.iter().rev() {
+        // Of a message line on its way in or out, only what is seen can be hit.
+        let mut seen = true;
+        let mut under = Vec::with_capacity(els.len());
+        for e in els {
+            match e {
+                El::Reveal(clip, _) => seen = clip.contains(x, y),
+                El::RevealEnd => seen = true,
+                _ if seen => under.push(e),
+                _ => {}
+            }
+        }
+        for e in under.into_iter().rev() {
             match e {
                 El::Trigger(r, h, ..) if r.contains(x, y) => return Some(*h),
                 El::Input(r, f, _) if r.contains(x, y) => {
@@ -2094,6 +2215,11 @@ impl ForwardPage {
     pub fn click(&mut self, hit: FwdHit) {
         match hit {
             FwdHit::Area | FwdHit::Scrollbar | FwdHit::Input(_) => {}
+            FwdHit::Reload => {
+                if self.reading.can_retry() {
+                    self.load();
+                }
+            }
             FwdHit::AddChannel => self.open_channel(None),
             FwdHit::AddRule => self.open_rule(None),
             FwdHit::ChannelEdit(i) => self.open_channel(Some(i)),
@@ -2158,18 +2284,22 @@ impl ForwardPage {
                     self.test_command(&c, typed);
                 }
             }
-            FwdHit::RetryFailed => self.commands.push(UiCommand::RetryDeliveries),
+            FwdHit::RetryFailed => self
+                .commands
+                .push(UiCommand::Operate(Origin::Forward, Operation::RetryDeliveries)),
             FwdHit::Apply => {
-                if self.dirty() && !self.busy {
+                if self.dirty() && !self.busy && self.reading.settled() {
                     self.busy = true;
                     self.result = None;
                     let secrets: Vec<(String, Option<String>)> =
                         self.secrets.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    self.commands
-                        .push(UiCommand::ApplyConfig(Box::new(ConfigChange::Forward {
+                    self.commands.push(UiCommand::ApplyConfig(
+                        Origin::Forward,
+                        Box::new(ConfigChange::Forward {
                             forward: self.draft.clone(),
                             secrets,
-                        })));
+                        }),
+                    ));
                 }
             }
             FwdHit::Revert => {
@@ -2346,6 +2476,8 @@ impl ForwardPage {
         hover: Option<FwdHit>,
         pressed: Option<FwdHit>,
     ) {
+        // The page gets shorter while a message goes.
+        self.scroll = self.scroll.clamp(0, self.max_scroll(panel, dpi, measure));
         let mut f = Frame::default();
         let color = |tone: Tone| -> Rgb {
             match tone {
@@ -2398,14 +2530,25 @@ impl ForwardPage {
         measure: &dyn Measure,
     ) {
         let s = |v| scale(v, dpi);
-        let now = self.clock.unwrap_or_else(std::time::Instant::now);
+        let now = self.now();
         let mut inputs = Vec::new();
         let mut menus = Vec::new();
+        // The page while a message line is drawn apart: (page, what is seen, opacity).
+        let mut page: Option<(Frame, Rect, f32)> = None;
         for e in els {
             match e {
+                El::Reveal(clip, alpha) => page = Some((std::mem::take(f), clip, alpha)),
+                El::RevealEnd => {
+                    if let Some((outer, clip, alpha)) = page.take() {
+                        let mut line = std::mem::replace(f, outer);
+                        line.fade(alpha);
+                        f.append_clipped(line, clip);
+                    }
+                }
                 El::Card(r) => widgets::card(f, r, t, dpi),
                 El::Dialog(r) => widgets::dialog_box(f, r, t, dpi),
                 El::Text(r, text, font, tone) => f.text(r, text, font, color(tone), Align::Left),
+                El::Para(r, text, font, tone) => f.paragraph(r, text, font, color(tone)),
                 El::Label(r, text) => f.text(
                     Rect::new(r.x, r.y - s(20), r.w, s(18)),
                     text,
@@ -2550,8 +2693,9 @@ impl ForwardPage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::bridge::Asked;
     use nlm_core::forward::ForwardStatus;
     use nlm_fluent::frame::ApproxMeasure;
 
@@ -2806,7 +2950,7 @@ mod tests {
         // Apply sends the draft and the secret.
         p.click(FwdHit::Apply);
         match p.commands.last().cloned() {
-            Some(UiCommand::ApplyConfig(c)) => match *c {
+            Some(UiCommand::ApplyConfig(_, c)) => match *c {
                 ConfigChange::Forward { forward, secrets } => {
                     assert_eq!(forward, p.draft);
                     assert_eq!(secrets, vec![(id.clone(), Some("1:abc".into()))]);
@@ -2816,7 +2960,7 @@ mod tests {
             c => panic!("{c:?}"),
         }
         assert!(p.busy);
-        p.apply(UiEvent::NetworkApplied(Ok(vec![])));
+        p.apply(UiEvent::NetworkApplied(Origin::Forward, Ok(vec![])));
         assert!(!p.busy && p.secrets.is_empty());
         assert_eq!(p.commands.last(), Some(&UiCommand::LoadForward));
         // Saved: now it can be tested.
@@ -3025,5 +3169,438 @@ mod tests {
         p.click(FwdHit::Cancel);
         let mut f = Frame::default();
         p.paint(&mut f, panel, 96, &t, &m, None, None);
+    }
+
+    /// The settings read and a save under way.
+    /// Whether `p` is waiting for the answer to a save (for the control center's tests).
+    pub(crate) fn is_saving(p: &ForwardPage) -> bool {
+        p.busy
+    }
+
+    pub(crate) fn saving() -> ForwardPage {
+        let mut p = page();
+        p.draft.channels.push(channel(true));
+        p.click(FwdHit::Apply);
+        assert!(p.busy);
+        p
+    }
+
+    /// S10: another page's answer to its save is not this page's.
+    #[test]
+    fn another_pages_answer_is_not_this_pages() {
+        let mut p = saving();
+        for other in Origin::ALL.into_iter().filter(|o| *o != Origin::Forward) {
+            p.apply(UiEvent::NetworkApplied(other, Err("another page".into())));
+        }
+        assert!(p.busy && p.result.is_none());
+        p.apply(UiEvent::NetworkApplied(Origin::Forward, Err("已取消".into())));
+        assert!(!p.busy);
+        assert_eq!(p.result, Some(Err("已取消".into())));
+    }
+
+    /// I5: every save ends with its own answer, so an error arriving meanwhile is another
+    /// request's: the page goes on applying and then shows what its save answered.
+    #[test]
+    fn an_error_is_not_the_answer_to_a_save() {
+        let mut p = saving();
+        for kind in Asked::ALL {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert!(p.busy && p.result.is_none());
+        p.apply(UiEvent::NetworkApplied(Origin::Forward, Err("已取消".into())));
+        assert!(!p.busy);
+        assert_eq!(p.result, Some(Err("已取消".into())));
+    }
+
+    /// A channel test is answered by its own event, a failure included: an error of another
+    /// request does not end the wait, the answer does and its reason is shown.
+    #[test]
+    fn a_channel_test_ends_with_its_own_answer() {
+        let mut p = page();
+        p.draft.channels.push(channel(true));
+        p.click(FwdHit::ChannelTest(0));
+        for kind in Asked::ALL {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert_eq!(p.tests.get("c1"), Some(&TestState::Busy));
+        let line = p.channel_line(0, &channel(true)).0;
+        assert!(line.contains("測試中…") && !line.contains("pipe"), "{line}");
+        p.apply(UiEvent::ChannelTested("c1".into(), Err("HTTP 401".into())));
+        assert!(p.channel_line(0, &channel(true)).0.contains("測試失敗：HTTP 401"));
+    }
+
+    fn texts(els: &[El]) -> Vec<String> {
+        els.iter()
+            .filter_map(|e| match e {
+                El::Text(_, t, ..) | El::Para(_, t, ..) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The enabled state of what changes the draft or saves it.
+    fn editing_controls(els: &[El]) -> Vec<(FwdHit, bool)> {
+        els.iter()
+            .filter_map(|e| match e {
+                El::Toggle(_, h, _, on)
+                | El::Subtle(_, h, _, on)
+                | El::Flat(_, h, _, _, _, on)
+                | El::Icon(_, h, _, on)
+                | El::Button(_, h, _, _, on) => Some((*h, *on)),
+                _ => None,
+            })
+            .filter(|(h, _)| {
+                !matches!(
+                    h,
+                    FwdHit::Reload | FwdHit::ChannelTest(_) | FwdHit::RetryFailed | FwdHit::Revert
+                )
+            })
+            .collect()
+    }
+
+    /// A failed read is said so with "read again"; the draft cannot be changed or applied
+    /// until a read succeeds, and "no channels yet" is not claimed of what was not read.
+    #[test]
+    fn a_failed_read_is_shown_and_can_be_retried() {
+        let m = ApproxMeasure { dpi: 96 };
+        let panel = Rect::new(195, 0, 945, 900);
+        let retry = |els: &[El]| {
+            els.iter().find_map(|e| match e {
+                El::Subtle(r, FwdHit::Reload, label, on) => Some((*r, label.clone(), *on)),
+                _ => None,
+            })
+        };
+        let loads = |p: &ForwardPage| p.commands.iter().filter(|c| **c == UiCommand::LoadForward).count();
+        let saves = |p: &ForwardPage| p.commands.iter().any(|c| matches!(c, UiCommand::ApplyConfig(..)));
+        let view = || {
+            UiEvent::Forward(Box::new(ForwardView {
+                config: ForwardConfig {
+                    channels: vec![channel(true)],
+                    ..Default::default()
+                },
+                status: ForwardStatus::default(),
+                receivers: Default::default(),
+            }))
+        };
+        for (lang, want, button) in [
+            (Lang::Zh, "無法讀取：pipe", "重新讀取"),
+            (Lang::En, "Cannot read: pipe", "Read again"),
+            (Lang::Ja, "読み取れません：pipe", "再読み込み"),
+        ] {
+            let mut p = ForwardPage::new(lang);
+            p.connected = true;
+            p.load();
+            p.apply(UiEvent::Error(Asked::Forward, "pi\u{202E}pe".into()));
+            let els = p.build(panel, 96, &m).0;
+            assert_eq!(texts(&els), [want], "nothing but the message");
+            assert_eq!(editing_controls(&els), []);
+            let (r, label, on) = retry(&els).expect("a retry button");
+            assert!((label.as_str(), on) == (button, true));
+            assert_eq!(p.hit(r.x + 3, r.y + 3, panel, 96, &m), Some(FwdHit::Reload));
+            p.click(FwdHit::Reload);
+            p.click(FwdHit::Reload);
+            assert_eq!(loads(&p), 2, "one read at a time");
+            let els = p.build(panel, 96, &m).0;
+            assert!(texts(&els) == [want] && !retry(&els).unwrap().2);
+            p.apply(view());
+            let els = p.build(panel, 96, &m).0;
+            assert!(!texts(&els).iter().any(|t| t == want) && retry(&els).is_none());
+            // Unapplied changes, then a read that fails: they stay but cannot be applied.
+            p.click(FwdHit::ChannelToggle(0));
+            let els = p.build(panel, 96, &m).0;
+            assert!(
+                editing_controls(&els).iter().all(|c| c.1),
+                "{:?}",
+                editing_controls(&els)
+            );
+            p.load();
+            p.click(FwdHit::Apply);
+            assert!(!saves(&p), "not from a copy being read again");
+            p.apply(UiEvent::Error(Asked::Forward, "pipe".into()));
+            let els = p.build(panel, 96, &m).0;
+            assert!(texts(&els).iter().any(|t| t == want) && retry(&els).unwrap().2);
+            let off = editing_controls(&els);
+            assert!(off.len() >= 6 && off.iter().all(|c| !c.1), "{off:?}");
+            p.click(FwdHit::Apply);
+            assert!(!saves(&p) && p.dirty());
+            p.click(FwdHit::Reload);
+            p.apply(view());
+            assert!(p.dirty(), "the draft is kept");
+            p.click(FwdHit::Apply);
+            assert!(saves(&p));
+            p.connected = false;
+            p.load();
+            p.apply(UiEvent::Error(Asked::Forward, "pipe".into()));
+            assert!(!retry(&p.build(panel, 96, &m).0).unwrap().2);
+        }
+    }
+
+    /// A read that fails while a save is under way is noted, and the save goes on.
+    #[test]
+    fn a_failed_read_does_not_end_a_save() {
+        let mut p = saving();
+        p.load();
+        p.apply(UiEvent::Error(Asked::Forward, "pipe".into()));
+        assert!(p.busy && p.result.is_none());
+        assert_eq!(p.reading.error(), Some("pipe"));
+        p.apply(UiEvent::NetworkApplied(Origin::Forward, Err("no".into())));
+        assert!(!p.busy && p.result == Some(Err("no".into())));
+    }
+
+    /// Another page's failed read is not shown here.
+    #[test]
+    fn only_its_own_failed_read_is_shown() {
+        let mut p = page();
+        p.load();
+        for kind in Asked::ALL.into_iter().filter(|k| *k != Asked::Forward) {
+            p.apply(UiEvent::Error(kind, "pipe".into()));
+        }
+        assert_eq!(p.reading.error(), None);
+        p.apply(UiEvent::Error(Asked::Forward, "pipe".into()));
+        assert_eq!(p.reading.error(), Some("pipe"));
+    }
+
+    pub(crate) fn shown(p: &ForwardPage) -> Vec<String> {
+        let m = ApproxMeasure { dpi: 96 };
+        texts(&p.build(Rect::new(195, 0, 945, 900), 96, &m).0)
+    }
+
+    /// Where everything but the message lines is, and the page's height; what follows a line
+    /// must begin below what is seen of it.
+    fn rest(p: &ForwardPage, panel: Rect, dpi: u32) -> Vec<i32> {
+        let (els, height) = p.build(panel, dpi, &ApproxMeasure { dpi });
+        let (mut out, mut line, mut floor) = (vec![height], None, i32::MIN);
+        for e in &els {
+            match e {
+                El::Reveal(clip, _) => {
+                    // The line above ends where this one is first seen.
+                    assert!(out[1..].iter().all(|y| *y < clip.y) && clip.right() <= panel.right());
+                    line = Some(*clip);
+                }
+                El::RevealEnd => floor = line.take().unwrap().bottom(),
+                _ if line.is_some() => {}
+                El::Card(r)
+                | El::Text(r, ..)
+                | El::Para(r, ..)
+                | El::Button(r, ..)
+                | El::Subtle(r, ..)
+                | El::Flat(r, ..)
+                | El::Icon(r, ..)
+                | El::Toggle(r, ..) => {
+                    assert!(r.y >= floor, "content at {} over a line down to {floor}", r.y);
+                    out.push(r.y);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The opacity of the text that contains `what`, if painted.
+    fn painted(p: &mut ForwardPage, panel: Rect, dpi: u32, what: &str) -> Option<f32> {
+        let t = Theme::new(true, nlm_fluent::theme::Accent::default());
+        let mut f = Frame::default();
+        p.paint(&mut f, panel, dpi, &t, &ApproxMeasure { dpi }, None, None);
+        f.ops.iter().find_map(|o| match o {
+            nlm_fluent::frame::Op::Text(x) if x.text.contains(what) => Some(x.alpha),
+            _ => None,
+        })
+    }
+
+    /// Both message lines slide in and out: the page moves with them and answers clicks
+    /// where it is, the button only while the message lasts.
+    #[test]
+    fn messages_slide_in_and_out() {
+        use std::time::{Duration, Instant};
+        crate::form::ANIMATIONS.with(|a| a.set(true));
+        let t0 = Instant::now();
+        let view = || {
+            UiEvent::Forward(Box::new(ForwardView {
+                config: ForwardConfig {
+                    channels: vec![channel(true)],
+                    ..Default::default()
+                },
+                status: ForwardStatus::default(),
+                receivers: Default::default(),
+            }))
+        };
+        type Act = fn(&mut ForwardPage, UiEvent);
+        let read: (Act, Act) = (
+            |p, _| {
+                p.load();
+                p.apply(UiEvent::Error(Asked::Forward, "zzz ".repeat(75)));
+            },
+            |p, view| {
+                p.load();
+                p.apply(view);
+            },
+        );
+        let operation: (Act, Act) = (
+            |p, _| p.apply(UiEvent::Operated(Origin::Forward, Err("zzz ".repeat(75)))),
+            |p, _| p.apply(UiEvent::Operated(Origin::Forward, Ok(()))),
+        );
+        for dpi in [96, 144, 192] {
+            for ((fail, over), first) in [(read, false), (read, true), (operation, false)] {
+                let m = ApproxMeasure { dpi };
+                let panel = Rect::new(scale(195, dpi), 0, scale(945, dpi), scale(1600, dpi));
+                let mut p = ForwardPage::new(Lang::Zh);
+                p.connected = true;
+                if !first {
+                    p.apply(view());
+                }
+                let set = |p: &mut ForwardPage, ms: u64| p.clock = Some(t0 + Duration::from_millis(ms));
+                // Every usable control is hit where it is laid out; returns the rows at which
+                // "read again" is.
+                let clicks = |p: &ForwardPage| -> usize {
+                    let els = p.build(panel, dpi, &m).0;
+                    let mut line = false;
+                    for e in &els {
+                        match e {
+                            El::Reveal(..) => line = true,
+                            El::RevealEnd => line = false,
+                            El::Button(r, h, _, _, true)
+                            | El::Subtle(r, h, _, true)
+                            | El::Flat(r, h, _, _, _, true)
+                            | El::Toggle(r, h, _, true)
+                                if !line =>
+                            {
+                                let at = p.hit(r.x + r.w / 2, r.y + r.h / 2, panel, dpi, &m);
+                                assert_eq!(at, Some(*h));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let Some(b) = find(&els, FwdHit::Reload) else { return 0 };
+                    (b.y - b.h..b.bottom() + b.h)
+                        .filter(|y| p.hit(b.x + b.w / 2, *y, panel, dpi, &m) == Some(FwdHit::Reload))
+                        .count()
+                };
+                let run = |p: &mut ForwardPage, from: u64| -> Vec<Vec<i32>> {
+                    (0..=22)
+                        .map(|i| {
+                            set(p, from + i * 10);
+                            clicks(p);
+                            rest(p, panel, dpi)
+                        })
+                        .collect()
+                };
+                let one_way = |steps: &[Vec<i32>]| {
+                    let (a, b) = (&steps[0], &steps[22]);
+                    assert_ne!(a, b, "it moves");
+                    for w in steps.windows(2) {
+                        for i in 0..a.len() {
+                            let step = (w[1][i] - w[0][i]) * (b[i] - a[i]).signum();
+                            let most = (b[i] - a[i]).abs() * 14 / 100 + 3;
+                            assert!((0..=most).contains(&step), "{} → {}", w[0][i], w[1][i]);
+                        }
+                    }
+                };
+                set(&mut p, 0);
+                let before = rest(&p, panel, dpi);
+                fail(&mut p, view());
+                if !first {
+                    assert_eq!(rest(&p, panel, dpi), before, "no jump at the start");
+                }
+                assert_eq!((clicks(&p), painted(&mut p, panel, dpi, "zzz")), (0, Some(0.0)));
+                one_way(&run(&mut p, 0));
+                // On its way in, the button is clicked where it is seen and nowhere else.
+                let mut partly = 0;
+                for ms in (0..=220).step_by(20) {
+                    set(&mut p, ms);
+                    let els = p.build(panel, dpi, &m).0;
+                    let Some(b) = find(&els, FwdHit::Reload) else { continue };
+                    let clip = els.iter().find_map(|e| match e {
+                        El::Reveal(c, _) => Some(*c),
+                        _ => None,
+                    });
+                    let clip = clip.unwrap();
+                    let seen = (b.y..b.bottom())
+                        .filter(|y| (clip.y..clip.bottom()).contains(y))
+                        .count();
+                    assert_eq!(clicks(&p), seen, "at {ms}");
+                    partly += usize::from(seen > 0 && (seen as i32) < b.h);
+                }
+                assert_eq!(partly > 0, find(&p.build(panel, dpi, &m).0, FwdHit::Reload).is_some());
+                set(&mut p, 80);
+                let a = painted(&mut p, panel, dpi, "zzz").unwrap();
+                assert!(a > 0.0 && a < 1.0 && p.animating(p.now()), "{a}");
+                set(&mut p, 1000);
+                assert_eq!(painted(&mut p, panel, dpi, "zzz"), Some(1.0));
+                assert!(!p.animating(p.now()));
+                let there = rest(&p, panel, dpi);
+                // Failed again: no replay.
+                fail(&mut p, view());
+                assert!(!p.animating(p.now()) && rest(&p, panel, dpi) == there);
+
+                set(&mut p, 2000);
+                over(&mut p, view());
+                assert!(p.animating(p.now()));
+                let steps = run(&mut p, 2000);
+                one_way(&steps);
+                if !first {
+                    assert_eq!((&steps[0], &steps[22]), (&there, &before));
+                }
+                for ms in (2000..=2220).step_by(20) {
+                    set(&mut p, ms);
+                    assert_eq!(clicks(&p), 0, "at {ms}");
+                }
+                // Turned around half way: on from there.
+                set(&mut p, 2110);
+                let half = rest(&p, panel, dpi)[0];
+                fail(&mut p, view());
+                assert_eq!(rest(&p, panel, dpi)[0], half);
+                over(&mut p, view());
+                assert_eq!(rest(&p, panel, dpi)[0], half);
+                set(&mut p, 2330);
+                assert_eq!(painted(&mut p, panel, dpi, "zzz"), None);
+                assert!(!p.animating(p.now()), "nothing left to paint");
+
+                // It failed while the page was not shown: there when the page opens.
+                fail(&mut p, view());
+                set(&mut p, 9000);
+                assert_eq!(painted(&mut p, panel, dpi, "zzz"), Some(1.0));
+                assert!(!p.animating(p.now()));
+
+                // Without the system's animations: gone and there at once.
+                crate::form::ANIMATIONS.with(|a| a.set(false));
+                over(&mut p, view());
+                assert_eq!(painted(&mut p, panel, dpi, "zzz"), None);
+                fail(&mut p, view());
+                assert_eq!(painted(&mut p, panel, dpi, "zzz"), Some(1.0));
+                assert!(!p.animating(p.now()));
+                crate::form::ANIMATIONS.with(|a| a.set(true));
+            }
+        }
+    }
+
+    /// Scrolled to its end, the page stays there while a message goes and takes its height
+    /// with it, instead of leaving an empty strip.
+    #[test]
+    fn a_page_scrolled_to_its_end_follows_a_message() {
+        use std::time::{Duration, Instant};
+        crate::form::ANIMATIONS.with(|a| a.set(true));
+        let t0 = Instant::now();
+        for dpi in [96, 144, 192] {
+            let m = ApproxMeasure { dpi };
+            let panel = Rect::new(scale(195, dpi), 0, scale(945, dpi), scale(300, dpi));
+            let mut p = page();
+            p.clock = Some(t0);
+            p.apply(UiEvent::Operated(Origin::Forward, Err("zzz ".repeat(75))));
+            p.clock = Some(t0 + Duration::from_millis(1000));
+            let there = p.max_scroll(panel, dpi, &m);
+            p.wheel(-120_000, panel, dpi, &m);
+            assert_eq!(p.scroll, there);
+            p.apply(UiEvent::Operated(Origin::Forward, Ok(())));
+            for ms in (1000..=1220).step_by(20) {
+                p.clock = Some(t0 + Duration::from_millis(ms));
+                painted(&mut p, panel, dpi, "zzz");
+                assert_eq!(p.scroll, p.max_scroll(panel, dpi, &m), "at {ms}");
+            }
+            assert!(0 < p.scroll && p.scroll < there);
+            // Not at its end: it stays where it is.
+            p.scroll = 1;
+            painted(&mut p, panel, dpi, "zzz");
+            assert_eq!(p.scroll, 1);
+        }
     }
 }

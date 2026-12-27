@@ -23,12 +23,24 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const LOST_AFTER: u32 = 2;
 /// Disks read from one answer (a QNAP has at most a few dozen bays, expansion units included).
 const MAX_DISKS: usize = 64;
+const MAX_VOLUMES: usize = 128;
+/// The longest text and element name taken from an answer, in characters: the whole state
+/// goes to every client in one frame.
+const MAX_TEXT: usize = 256;
+const MAX_NAME: usize = 64;
 
 // ------------------------------------------------------------------------------- XML
 
-/// Contents of the first `<name>…</name>` (or None); CDATA unwrapped, entities decoded.
+/// Contents of the first `<name>…</name>` (or None); CDATA unwrapped, entities decoded, cleaned
+/// and at most [`MAX_TEXT`] long.
 pub fn tag(xml: &str, name: &str) -> Option<String> {
-    first_block(xml, name).map(text)
+    first_block(xml, name).map(|b| short(&text(b), MAX_TEXT))
+}
+
+/// Control characters are replaced, not removed: what is judged ("Good") must not come of it.
+fn short(s: &str, max: usize) -> String {
+    let end = s.char_indices().nth(max).map_or(s.len(), |(i, _)| i);
+    nlm_nut::parser::clean(&s[..end])
 }
 
 /// The first `<name>…</name>` only: stops there (callers that need one element must not
@@ -140,7 +152,7 @@ pub fn leaves(xml: &str) -> Vec<(String, String)> {
         }
         let Some(gt) = after.find('>') else { break };
         if after[..gt].ends_with('/') {
-            out.push((name.to_string(), String::new()));
+            out.push((short(name, MAX_NAME), String::new()));
             rest = &after[gt + 1..];
             continue;
         }
@@ -166,7 +178,7 @@ pub fn leaves(xml: &str) -> Vec<(String, String)> {
             !t.contains('<')
         };
         if plain {
-            out.push((name.to_string(), text(body)));
+            out.push((short(name, MAX_NAME), short(&text(body), MAX_TEXT)));
         }
     }
     out
@@ -288,6 +300,7 @@ pub fn parse_disks(xml: &str) -> Vec<NasDisk> {
 pub fn parse_volumes(xml: &str) -> Vec<NasVolume> {
     let uses: Vec<(String, Option<u64>, Option<u64>)> = blocks(xml, "volumeUse")
         .into_iter()
+        .take(MAX_VOLUMES)
         .map(|u| {
             let n = |k: &str| tag(u, k).as_deref().and_then(number).map(|v| v as u64);
             (
@@ -300,6 +313,7 @@ pub fn parse_volumes(xml: &str) -> Vec<NasVolume> {
     let list = blocks(xml, "volumeList").into_iter().next().unwrap_or("");
     blocks(list, "volume")
         .into_iter()
+        .take(MAX_VOLUMES)
         .map(|v| {
             let id = tag(v, "volumeValue").unwrap_or_default();
             let usage = uses.iter().find(|u| u.0 == id);
@@ -348,7 +362,9 @@ async fn login(cfg: &NasConfig, username: &str, password: &str) -> Result<Sessio
         }
         return Err("login refused (user name or password)".into());
     }
-    let sid = tag(&xml, "authSid")
+    // As it is: it is sent back, never shown.
+    let sid = first_block(&xml, "authSid")
+        .map(text)
         .filter(|s| !s.is_empty())
         .ok_or("login: no session id")?;
     Ok(Session {
@@ -512,8 +528,9 @@ pub fn parse_network(xml: &str) -> NasSection {
     }
     let dns: Vec<String> = blocks(root, "DNS_LIST")
         .into_iter()
-        .map(text)
+        .map(|d| short(&text(d), MAX_TEXT))
         .filter(|d| !d.is_empty())
+        .take(8)
         .collect();
     if !dns.is_empty() {
         items.push(("DNS".into(), dns.join("、")));
@@ -551,6 +568,7 @@ pub fn parse_section(title: &str, xml: &str) -> NasSection {
                     .filter(|(k, v)| !v.is_empty() && !NOISE.contains(&k.as_str())),
             );
         }
+        items.truncate(30);
     }
     NasSection {
         title: title.to_string(),
@@ -736,14 +754,7 @@ pub fn start(app: Arc<App>, mut stop: watch::Receiver<bool>) -> NasHandle {
         let mut lost = false;
         let mut last_key: Option<(NasConfig, String, String)> = None;
         loop {
-            let cfg = app.config().await.nas;
-            let text = |name| {
-                app.secret(name)
-                    .map(|v| String::from_utf8_lossy(&v).into_owned())
-                    .unwrap_or_default()
-            };
-            let password = text(SECRET_PASSWORD);
-            let username = text(SECRET_USERNAME);
+            let (cfg, username, password) = app.nas_access().await;
             let password_set = !password.is_empty();
             let username_set = !username.is_empty();
             let wait = Duration::from_secs(cfg.poll_minutes.clamp(1, 1440) as u64 * 60);
@@ -857,6 +868,53 @@ mod tests {
         let one = |i: usize| format!("<entry><HDNo>{i}</HDNo><Model>M</Model><Serial>S{i}</Serial></entry>");
         let xml = format!("<Disk_Info>{}</Disk_Info>", (0..500).map(one).collect::<String>());
         assert_eq!(parse_disks(&xml).len(), MAX_DISKS);
+    }
+
+    /// A hostile NAS cannot make its state larger than a frame: elements nested in each other
+    /// give the same text several times, and control characters grow in JSON.
+    #[test]
+    fn texts_are_limited() {
+        let started = std::time::Instant::now();
+        let nested = |names: &[String], inner: &str| {
+            let open: String = names.iter().map(|n| format!("<{n}>")).collect();
+            let close: String = names.iter().rev().map(|n| format!("</{n}>")).collect();
+            format!("{open}{inner}{close}")
+        };
+        for junk in ["\u{1}", "\"", "\u{1F4BE}"] {
+            let junk = junk.repeat(240 * 1024 / junk.len());
+            let ports: Vec<String> = (1..=8)
+                .flat_map(|i| ["eth_ip", "eth_max_speed", "eth_usage", "eth_mac"].map(|n| format!("{n}{i}")))
+                .chain(["DNS_LIST", "timezone", "server_name", "serial_number"].map(String::from))
+                .collect();
+            let xml = format!("<root><nic_cnt>8</nic_cnt>{}</root>", nested(&ports, &junk));
+            let fields = ["HDNo", "Model", "Serial", "Capacity", "Health"].map(String::from);
+            let disk = format!(
+                "<Disk_Info><entry>{}<other>{junk}</other></entry></Disk_Info>",
+                nested(&fields, &junk)
+            );
+            let volumes = "<volume><volumeValue>1</volumeValue></volume>".repeat(5000);
+            let st = NasStatus {
+                system: Some(parse_sysinfo(&xml)),
+                disks: parse_disks(&disk),
+                volumes: parse_volumes(&format!("<volumeList>{volumes}</volumeList>")),
+                sections: vec![parse_network(&xml), parse_section("s", &format!("<a>{junk}</a>"))],
+                ..Default::default()
+            };
+            assert_eq!(st.disks.len(), 1);
+            assert!(st.volumes.len() <= 128);
+            assert!(st.disks[0].model.chars().count() <= 256);
+            assert!(!st.disks[0].details.is_empty());
+            let size = serde_json::to_vec(&st).unwrap().len();
+            assert!(size < 256 * 1024, "{size}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    /// A replaced control character never makes another word of a value that is judged.
+    #[test]
+    fn a_cleaned_health_is_not_a_good_one() {
+        let xml = "<Disk_Info><entry><Model>M</Model><Health>Go\u{1}od</Health></entry></Disk_Info>";
+        assert!(!parse_disks(xml)[0].healthy());
     }
 
     /// Inputs that once crashed the NAS reader (found by fuzzing).

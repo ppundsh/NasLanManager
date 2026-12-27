@@ -4,7 +4,7 @@
 
 use crate::text::{tr, Lang};
 use nlm_core::nas::{NasLink, NasStatus};
-use nlm_core::ups::{StopAction, UpsLink, UpsStatus};
+use nlm_core::ups::{CountdownReason, StopAction, UpsLink, UpsStatus};
 
 /// "NAS：4 顆硬碟正常 · 最高 39 °C", or what is wrong.
 pub fn nas_line(l: Lang, st: Option<&NasStatus>) -> String {
@@ -84,9 +84,16 @@ pub fn ups_line(l: Lang, st: Option<&UpsStatus>) -> String {
             StopAction::Sleep => tr(l, "睡眠", "Sleep"),
         };
         let (m, s) = (c.remaining_secs / 60, c.remaining_secs % 60);
-        return match l {
-            Lang::En => format!("UPS: {what} in {m}:{s:02}"),
-            _ => format!("UPS：{what}倒數 {m}:{s:02}"),
+        return match (c.reason, l) {
+            (CountdownReason::LowBattery, Lang::En) => format!("UPS: {what} in {m}:{s:02}"),
+            (CountdownReason::LowBattery, _) => format!("UPS：{what}倒數 {m}:{s:02}"),
+            (CountdownReason::LinkLost, Lang::Zh) => format!("停電期間失去 UPS 連線：{what}倒數 {m}:{s:02}"),
+            (CountdownReason::LinkLost, Lang::En) => {
+                format!("UPS connection lost during a power cut: {what} in {m}:{s:02}")
+            }
+            (CountdownReason::LinkLost, Lang::Ja) => {
+                format!("停電中に UPS との接続が失われました：{what}まで {m}:{s:02}")
+            }
         };
     }
     match &st.link {
@@ -168,8 +175,21 @@ mod tests {
         ups.countdown = Some(Countdown {
             action: StopAction::Shutdown,
             remaining_secs: 95,
+            reason: Default::default(),
+            remaining_ms: 95_000,
         });
         assert_eq!(ups_line(Lang::Zh, Some(&ups)), "UPS：關機倒數 1:35");
+        assert_eq!(ups_line(Lang::En, Some(&ups)), "UPS: Shutdown in 1:35");
+        ups.countdown.as_mut().unwrap().reason = nlm_core::ups::CountdownReason::LinkLost;
+        assert_eq!(ups_line(Lang::Zh, Some(&ups)), "停電期間失去 UPS 連線：關機倒數 1:35");
+        assert_eq!(
+            ups_line(Lang::En, Some(&ups)),
+            "UPS connection lost during a power cut: Shutdown in 1:35"
+        );
+        assert_eq!(
+            ups_line(Lang::Ja, Some(&ups)),
+            "停電中に UPS との接続が失われました：シャットダウンまで 1:35"
+        );
         assert_eq!(ups_line(Lang::En, None), "UPS: waiting for the service…");
     }
 }

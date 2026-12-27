@@ -4,6 +4,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(windows)]
+#[path = "../src/folder.rs"]
+mod folder;
 #[path = "../src/payload.rs"]
 mod payload;
 #[path = "../src/plan.rs"]

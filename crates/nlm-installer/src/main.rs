@@ -17,6 +17,8 @@ mod payload;
 mod plan;
 
 #[cfg(windows)]
+mod folder;
+#[cfg(windows)]
 mod win;
 
 #[cfg(windows)]

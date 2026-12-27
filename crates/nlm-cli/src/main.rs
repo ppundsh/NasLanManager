@@ -35,15 +35,19 @@
 //!                              --grant lets process <pid>, the control center, run further
 //!                              commands without UAC until 15 minutes pass unused)
 //!   ups history [hours]        samples and statistics (default 24 h)
-//!   ups cancel                 cancel the low-battery countdown
+//!   ups cancel                 cancel the shutdown countdown
 //!   ups calibration reset      forget the runtime learned from discharges (elevated; new battery)
-//!   ups password <pw> | --clear   the NUT password (elevated)
+//!   ups password <pw> | --clear   the NUT password (elevated), for the server configured now.
+//!                              Saving another server deletes it, unless that happens within
+//!                              120 seconds of setting it: then it is taken to the new server.
 //!   nas | nas refresh          NAS status (QNAP) / read it now
 //!   nas test <url> [user|-] [password]   log in and read once (omitted / "-": the stored one)
-//!   nas user <name> | --clear     the NAS user name (elevated; encrypted store)
+//!   nas user <name> | --clear     the NAS user name (elevated; encrypted store), for the
+//!                              address configured now, like "ups password": the same 120
+//!                              seconds apply, to user name and password together
 //!   nas probe                     save the answers of read-only NAS requests to the log
 //!                                 folder (elevated; for adding NAS details)
-//!   nas password <pw> | --clear   the NAS password (elevated)
+//!   nas password <pw> | --clear   the NAS password (elevated), as for "nas user"
 //!   update | update download   latest release / download and verify its installer
 //!   update install <path> --wait-pid <pid> [--result <file>]
 //!                              start a downloaded installer (elevated; the control center
@@ -58,11 +62,13 @@
 //!                              save the configuration and apply it in one go (elevated; the
 //!                              control center runs this through UAC and reads --result). A
 //!                              top-level "smtp_password", "snmp_auth_password",
-//!                              "snmp_priv_password", "webhook_token", "ups_password" or
-//!                              "nas_username", "nas_password" (string, or null to
-//!                              clear), and "forward_secrets" ({"<channel>": value or
-//!                              null}), are stored in the encrypted store first and never in
-//!                              the configuration.
+//!                              "snmp_priv_password", "webhook_token" (string, or null to
+//!                              clear) are stored in the encrypted store first and never in
+//!                              the configuration. "ups_password", "nas_username",
+//!                              "nas_password" (string, or null to clear) and
+//!                              "forward_secrets" ({"<channel>": value or null}) too, but
+//!                              together with the configuration: they are for the addresses
+//!                              in it.
 //!   watch                      print events as they arrive
 //!   sbom [--text]              software bill of materials: CycloneDX 1.5 JSON (or a table);
 //!                              no service needed
@@ -75,7 +81,7 @@
 mod net;
 
 use nlm_core::notification::{Folder, Query, Severity};
-use nlm_ipc::{Request, Response, TestNotification};
+use nlm_ipc::{DeviceCredentials, Request, Response, SnmpPasswords, TestNotification};
 
 fn usage() -> ! {
     eprintln!(
@@ -240,11 +246,11 @@ fn build_request(args: &[String]) -> Request {
             (Some("v3"), Some("reset"), None) => Request::ResetSnmpState,
             (Some("password"), Some(which @ ("auth" | "priv")), Some(p)) => {
                 let v = Some((p != "--clear").then(|| p.clone()));
-                if which == "auth" {
-                    Request::SetSnmpPasswords { auth: v, privacy: None }
+                Request::SetSnmpPasswords(if which == "auth" {
+                    snmp_passwords(v, None)
                 } else {
-                    Request::SetSnmpPasswords { auth: None, privacy: v }
-                }
+                    snmp_passwords(None, v)
+                })
             }
             _ => usage(),
         },
@@ -489,6 +495,35 @@ fn print(resp: &Response) {
     }
 }
 
+fn snmp_passwords(auth: Option<Option<String>>, privacy: Option<Option<String>>) -> SnmpPasswords {
+    SnmpPasswords {
+        auth: auth.into(),
+        privacy: privacy.into(),
+    }
+}
+
+/// The configuration of an apply-config file and the credentials for the addresses in it (the
+/// devices' and the forwarding channels'), as one request: they take effect together.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn with_credentials(
+    req: Request,
+    [ups_password, nas_username, nas_password]: [Option<Option<String>>; 3],
+    channels: Vec<(String, Option<String>)>,
+) -> Request {
+    match req {
+        Request::SetConfig(config) => Request::SetConfigWithCredentials {
+            config,
+            credentials: DeviceCredentials {
+                nas_username: nas_username.into(),
+                nas_password: nas_password.into(),
+                ups_password: ups_password.into(),
+                channels: channels.into_iter().map(|(id, s)| (id, Some(s).into())).collect(),
+            },
+        },
+        req => req,
+    }
+}
+
 #[cfg(windows)]
 async fn run(dev: bool, args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     // A mistyped command is reported as such, not as "cannot reach the service".
@@ -528,27 +563,6 @@ async fn run(dev: bool, args: Vec<String>) -> Result<(), Box<dyn std::error::Err
                     return Err(message);
                 }
             }
-            for req in [
-                ups_password.map(Request::SetUpsPassword),
-                nas_username.map(Request::SetNasUsername),
-                nas_password.map(Request::SetNasPassword),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if let Response::Error { message, .. } = client.call(req).await.map_err(|e| e.to_string())? {
-                    return Err(message);
-                }
-            }
-            for (channel, secret) in forward_secrets(&args) {
-                if let Response::Error { message, .. } = client
-                    .call(Request::SetChannelSecret { channel, secret })
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    return Err(message);
-                }
-            }
             if let Some(t) = webhook_token {
                 if let Response::Error { message, .. } = client
                     .call(Request::SetWebhookToken(t))
@@ -559,14 +573,13 @@ async fn run(dev: bool, args: Vec<String>) -> Result<(), Box<dyn std::error::Err
                 }
             }
             if snmp_auth.is_some() || snmp_priv.is_some() {
-                let req = Request::SetSnmpPasswords {
-                    auth: snmp_auth,
-                    privacy: snmp_priv,
-                };
+                let req = Request::SetSnmpPasswords(snmp_passwords(snmp_auth, snmp_priv));
                 if let Response::Error { message, .. } = client.call(req).await.map_err(|e| e.to_string())? {
                     return Err(message);
                 }
             }
+            let credentials = [ups_password, nas_username, nas_password];
+            let req = with_credentials(req, credentials, forward_secrets(&args));
             // A refused configuration (invalid DHCP settings…) must not be applied.
             if let Response::Error { message, .. } = client.call(req).await.map_err(|e| e.to_string())? {
                 return Err(message);
@@ -960,6 +973,134 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert!(v.contains(&("tg".into(), Some("123:abc".into()))) && v.contains(&("old".into(), None)));
         assert!(super::forward_secrets_in("{}").is_empty());
+    }
+
+    /// The device credentials of the file go out with its configuration, in one request: a
+    /// string sets, null clears, a missing field (or anything else) keeps.
+    #[test]
+    fn device_credentials_travel_with_the_configuration() {
+        use nlm_ipc::{Request, SecretChange};
+        let config = nlm_core::config::AppConfig {
+            nas: nlm_core::nas::NasConfig {
+                url: "http://10.0.0.9:8080".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let set = |v: &str| SecretChange::Set(v.into());
+        for (value, want) in [
+            (Some("typed".into()), set("typed")),
+            (Some(serde_json::Value::Null), SecretChange::Clear),
+            (Some(5.into()), SecretChange::Keep),
+            (None, SecretChange::Keep),
+        ] {
+            for n in 0..3 {
+                let mut v = serde_json::to_value(&config).unwrap();
+                let names = ["ups_password", "nas_username", "nas_password"];
+                if let Some(value) = &value {
+                    v[names[n]] = value.clone();
+                }
+                let text = v.to_string();
+                let req = Request::SetConfig(super::parse_config(&text).unwrap());
+                let req = super::with_credentials(req, names.map(|k| super::password_field(&text, k)), Vec::new());
+                let Request::SetConfigWithCredentials { config: c, credentials } = req else {
+                    panic!("{req:?}")
+                };
+                assert_eq!(c, config);
+                let got = [
+                    credentials.ups_password,
+                    credentials.nas_username,
+                    credentials.nas_password,
+                ];
+                for (i, got) in got.into_iter().enumerate() {
+                    let want = if i == n { &want } else { &SecretChange::Keep };
+                    assert_eq!(got, *want, "{}", names[i]);
+                }
+            }
+        }
+    }
+
+    /// So do the secrets of the forwarding channels, as they arrive at the service: a string
+    /// sets, null clears; a channel that is not named, or with anything else, is kept. Without
+    /// any, the request is one that a service from before them takes.
+    #[test]
+    fn channel_secrets_travel_with_the_configuration() {
+        use nlm_ipc::{ClientFrame, Request, SecretChange};
+        let config = nlm_core::config::AppConfig::default();
+        let set = |v: &str| SecretChange::Set(v.into());
+        for (field, want) in [
+            (
+                serde_json::json!({"tg": "1:abc", "old": null, "odd": "clear", "bad": 5}),
+                vec![
+                    ("odd", set("clear")),
+                    ("old", SecretChange::Clear),
+                    ("tg", set("1:abc")),
+                ],
+            ),
+            (serde_json::json!({}), vec![]),
+            (serde_json::Value::Null, vec![]),
+        ] {
+            let mut v = serde_json::to_value(&config).unwrap();
+            v["forward_secrets"] = field;
+            let text = v.to_string();
+            let req = Request::SetConfig(super::parse_config(&text).unwrap());
+            let body = super::with_credentials(req, [None, None, None], super::forward_secrets_in(&text));
+            let frame = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
+            assert_eq!(frame.contains("channels\":{\""), !want.is_empty());
+            let Request::SetConfigWithCredentials { config: c, credentials } =
+                serde_json::from_str::<ClientFrame>(&frame).unwrap().body
+            else {
+                panic!("another request")
+            };
+            assert_eq!(c, config);
+            let want = want.into_iter().map(|(id, c)| (id.to_string(), c)).collect();
+            assert_eq!(credentials.channels, want);
+            assert_eq!(credentials.nas_username, SecretChange::Keep);
+        }
+    }
+
+    /// `null` in an apply-config file and `--clear` arrive at the service as "clear"; the other
+    /// password is kept.
+    #[test]
+    fn snmp_passwords_are_cleared() {
+        use nlm_ipc::{ClientFrame, Request, SecretChange, SnmpPasswords};
+        let arrives = |body: Request| {
+            let frame = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
+            match serde_json::from_str::<ClientFrame>(&frame).unwrap().body {
+                Request::SetSnmpPasswords(SnmpPasswords { auth, privacy }) => [auth, privacy],
+                _ => panic!("another request"),
+            }
+        };
+        let changes = [
+            (None, SecretChange::Keep),
+            (Some(serde_json::Value::Null), SecretChange::Clear),
+            (Some("typed-pw-1".into()), SecretChange::Set("typed-pw-1".into())),
+        ];
+        for (auth, auth_change) in &changes {
+            for (privacy, priv_change) in &changes {
+                let mut v = serde_json::json!({});
+                for (k, value) in [("snmp_auth_password", auth), ("snmp_priv_password", privacy)] {
+                    if let Some(value) = value {
+                        v[k] = value.clone();
+                    }
+                }
+                let field = |k| super::password_field(&v.to_string(), k);
+                let p = super::snmp_passwords(field("snmp_auth_password"), field("snmp_priv_password"));
+                let want = [auth_change.clone(), priv_change.clone()];
+                assert_eq!(arrives(Request::SetSnmpPasswords(p)), want, "{v}");
+            }
+        }
+        for (typed, change) in [
+            ("--clear", SecretChange::Clear),
+            ("typed-pw-1", SecretChange::Set("typed-pw-1".into())),
+        ] {
+            for (n, which) in ["auth", "priv"].into_iter().enumerate() {
+                let args = ["snmp", "password", which, typed].map(String::from);
+                let mut want = [SecretChange::Keep, SecretChange::Keep];
+                want[n] = change.clone();
+                assert_eq!(arrives(super::build_request(&args)), want, "{args:?}");
+            }
+        }
     }
 
     #[test]

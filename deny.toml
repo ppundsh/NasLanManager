@@ -43,6 +43,12 @@ allow = [
 ]
 confidence-threshold = 0.9
 
+# libfuzzer-sys bundles libFuzzer (NCSA, compatible with the GPL). It is used only for fuzz
+# testing (fuzz/) and is not part of any released program.
+[[licenses.exceptions]]
+allow = ["NCSA"]
+crate = "libfuzzer-sys"
+
 [bans]
 # Two versions of one crate are allowed (several come from the ecosystem: getrandom, rand,
 # windows-*), but listed so they can be cleaned up.
